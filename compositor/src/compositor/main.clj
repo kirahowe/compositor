@@ -47,12 +47,29 @@
           (.write out (pr-str req)) (.write out "\n") (.flush out)
           (edn/read-string (.readLine in)))))))
 
-(defn- reply! [{:keys [ok error data]}]
+(defn- reply! [{:keys [ok error]}]
   (if error
     (binding [*out* *err*] (println "✗" error) (System/exit 1))
     (do (when (some? ok) (prn ok)) ok)))
 
 ;; ── init ─────────────────────────────────────────────────────────────────────
+
+(defn- sh-quote [s] (str "'" (str/replace s "'" "'\\''") "'"))
+
+(defn- daemon-cmd
+  "The shell command tmux window 0 runs. Resolved from how *this* process was
+   invoked, so `comp init` works from an install and from a source checkout
+   alike: explicit :daemon-cmd config beats `comp` on PATH (bbin/Homebrew),
+   beats the uberscript we're running from, beats `bb --config <bb.edn>` (a
+   source checkout)."
+  [cfg]
+  (or (:daemon-cmd cfg)
+      (when (fs/which "comp") "comp _daemon")
+      (when-let [f (System/getProperty "babashka.file")]
+        (str (sh-quote (str (fs/canonicalize f))) " _daemon"))
+      (when-let [c (System/getProperty "babashka.config")]
+        (str "bb --config " (sh-quote (str (fs/canonicalize c))) " comp _daemon"))
+      "comp _daemon"))
 
 (defn- check-gitignore
   "Warn (don't fail) if build output / dev DB likely isn't ignored — jj would
@@ -66,7 +83,7 @@
         (println "⚠ .gitignore may not cover:" (str/join ", " missing)
                  "— build output can pollute the composite. Add it before heavy use.")))))
 
-(defn cmd-init [args]
+(defn cmd-init [_args]
   (let [repo  (config/repo-root)
         state (config/state-root repo)
         cfg   (config/save-config state (merge config/defaults (config/load-config state)))
@@ -79,11 +96,17 @@
                  "revset-aliases.\"immutable_heads()\"" (str "present(" (:trunk cfg) ")")]
             :check? false)
     (check-gitignore repo)
-    (graph/init! proj)
-    (tmux/ensure-session cfg {:window "daemon" :dir (:repo proj) :cmd "comp _daemon"})
-    (tmux/new-window cfg {:wname "dev" :dir (config/dev-ws-dir state) :cmd (:dev-server-cmd cfg)})
-    (println "✓ Initialized. Daemon + dev server are running in tmux -L compositor.")
-    (println "  Attach:  tmux -L compositor attach")
+    (when-not (graph/initialized? proj)               ; re-init = ensure up, not re-create
+      (graph/init! proj))
+    (tmux/ensure-session cfg {:window "daemon" :dir (:repo proj) :cmd (daemon-cmd cfg)})
+    (let [wins (set (tmux/list-windows cfg))]
+      (when-not (wins "daemon")
+        (tmux/new-window cfg {:wname "daemon" :dir (:repo proj) :cmd (daemon-cmd cfg)}))
+      (when-not (wins "dev")
+        (tmux/new-window cfg {:wname "dev" :dir (config/dev-ws-dir state)
+                              :cmd (:dev-server-cmd cfg)})))
+    (println (str "✓ Initialized. Daemon + dev server are running in " (:mux cfg) "."))
+    (println (str "  Attach:  " (:mux cfg) " attach"))
     (println "  Then:    comp new \"add a dark mode toggle\"")))
 
 ;; ── ls rendering ─────────────────────────────────────────────────────────────

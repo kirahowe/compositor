@@ -1,4 +1,4 @@
-{:paths ["src" "resources"]
+{:paths ["src" "resources" "test"]
  :min-bb-version "1.12.218"     ; latest; ≥1.12.215 gives bundled JLine3 for the charm.clj TUI
  :deps {}
  ;; Everything the daemon needs at runtime is either built into bb
@@ -11,23 +11,27 @@
  :tasks
  {:requires ([babashka.fs :as fs])
 
-  comp        {:doc  "Run compositor from source: bb comp <cmd> ..."
-               :task (apply clojure.core/require '[compositor.main])
+  comp        {:doc      "Run compositor from source: bb comp <cmd> ..."
+               :requires ([compositor.main])
+               :task     (apply compositor.main/-main *command-line-args*)
                :override-builtin true}
 
-  test        {:doc  "Run unit tests"
-               :task (do (require '[clojure.test :as t])
-                         (require '[compositor.jj-test]
-                                  '[compositor.graph-test]
-                                  '[compositor.config-test])
-                         (let [{:keys [fail error]}
+  test        {:doc      "Run unit tests"
+               :requires ([clojure.test :as t]
+                          [compositor.jj-test]
+                          [compositor.graph-test]
+                          [compositor.config-test])
+               :task     (let [{:keys [fail error]}
                                (t/run-tests 'compositor.jj-test
                                             'compositor.graph-test
                                             'compositor.config-test)]
-                           (System/exit (if (pos? (+ fail error)) 1 0))))}
+                           (System/exit (if (pos? (+ fail error)) 1 0)))}
 
   integration {:doc  "Shell-level jj/tmux integration test (needs jj + tmux)"
                :task (shell "bash" "test/integration.sh")}
+
+  e2e         {:doc  "Live end-to-end: real daemon/tmux/dev server, fake agents (needs jj, tmux, python3, curl)"
+               :task (shell "bash" "test/e2e.sh")}
 
   lint        {:doc  "clj-kondo static analysis"
                :task (shell "clj-kondo" "--lint" "src" "test")}

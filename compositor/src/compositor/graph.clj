@@ -21,10 +21,18 @@
   (or (:megamerge @(:cache store))
       (jj/change-id ctx "dev@-")))
 
+(defn initialized?
+  "Has init! already run for this project? (megamerge recorded + dev workspace
+   on disk). A partial state between the two is repaired by reconcile, not by
+   re-running init!."
+  [{:keys [store state]}]
+  (boolean (and (:megamerge @(:cache store))
+                (fs/exists? (config/dev-ws-dir state)))))
+
 (defn init!
   "Create the megamerge (parented on trunk only) and the dev workspace whose @
    is its scratch child. Returns the megamerge change id, recorded in the store."
-  [{:keys [ctx cfg store state] :as proj}]
+  [{:keys [ctx cfg store state]}]
   (let [trunk (:trunk cfg)
         mm    (jj/new-commit ctx [trunk] "compositor: composite")
         devwc (config/dev-ws-dir state)]

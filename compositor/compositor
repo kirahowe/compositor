@@ -1,0 +1,963 @@
+#!/usr/bin/env bb
+(ns compositor.config
+  "Project configuration and the paths that hang off it. Every value here is
+   somebody else's program (spec §5) — dev server, agent, warmup — which is
+   the product boundary: we own only the composite.
+
+   State lives outside the repo, keyed by a hash of the repo's canonical path,
+   so agents can't see each other and our watchers don't recurse into the
+   repo (review F14):
+     <XDG_STATE_HOME>/compositor/<hash>/
+       config.edn        this map
+       state.edn         session records (store.clj)
+       daemon.port       the localhost port the daemon is listening on
+       daemon.log
+       ws/<sid>          session workspaces
+       ws/dev            the dev (composite) workspace"
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str])
+  (:import [java.security MessageDigest]))
+
+(def defaults
+  {:trunk           "main"
+   :dev-server-cmd  "npm run dev"
+   :agent-cmd       "claude {prompt}"     ; {prompt} = the intent, passed as argv (review F9)
+   :warmup-cmd      nil
+   :open-app-cmd    "open http://localhost:3000"
+   :mux             "tmux -L compositor"
+   ;; A session whose diff touches any of these is exclusive (spec §9, F13).
+   ;; Lockfiles are migrations in disguise: two `npm install`s collide forever.
+   :exclusive-globs ["**/migrations/**"
+                     "**/package-lock.json" "**/pnpm-lock.yaml" "**/yarn.lock"
+                     "**/Cargo.lock" "**/poetry.lock" "**/deps.edn"]
+   :db-snapshot-cmd nil
+   :db-restore-cmd  nil
+   :agent-done-hook "none"})               ; "claude" | "codex" | "none" (F8)
+
+(defn- sha256-hex [^String s]
+  (let [d (.digest (MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))]
+    (apply str (map #(format "%02x" %) d))))
+
+(defn repo-root
+  "Canonical absolute path of the repo containing `dir` (defaults to cwd).
+   Requires a .jj or .git marker; throws with a friendly message otherwise."
+  ([] (repo-root (fs/cwd)))
+  ([dir]
+   (loop [d (fs/canonicalize dir)]
+     (cond
+       (or (fs/exists? (fs/path d ".jj")) (fs/exists? (fs/path d ".git")))
+       (str d)
+       (nil? (fs/parent d))
+       (throw (ex-info "Not inside a repo (no .jj or .git found)."
+                       {:from (str dir)}))
+       :else (recur (fs/parent d))))))
+
+(defn state-root
+  "The per-project state directory for `repo` (created on demand)."
+  [repo]
+  (let [base (or (System/getenv "XDG_STATE_HOME")
+                 (str (fs/path (fs/home) ".local" "state")))]
+    (str (fs/path base "compositor" (subs (sha256-hex repo) 0 16)))))
+
+;; Path helpers — one place so nobody hardcodes layout.
+(defn config-file [state]  (str (fs/path state "config.edn")))
+(defn state-file  [state]  (str (fs/path state "state.edn")))
+(defn port-file   [state]  (str (fs/path state "daemon.port")))
+(defn log-file    [state]  (str (fs/path state "daemon.log")))
+(defn ws-root     [state]  (str (fs/path state "ws")))
+(defn ws-dir      [state sid] (str (fs/path state "ws" (str sid))))
+(defn dev-ws-dir  [state]  (str (fs/path state "ws" "dev")))
+
+(defn validate
+  "Minimal contract check. Returns cfg or throws ex-info listing problems."
+  [cfg]
+  (let [problems (cond-> []
+                   (str/blank? (:trunk cfg))          (conj ":trunk is required")
+                   (str/blank? (:dev-server-cmd cfg)) (conj ":dev-server-cmd is required")
+                   (not (str/includes? (:agent-cmd cfg) "{prompt}"))
+                   (conj ":agent-cmd must contain {prompt}")
+                   (not (contains? #{"claude" "codex" "none"} (:agent-done-hook cfg)))
+                   (conj ":agent-done-hook must be claude|codex|none"))]
+    (if (seq problems)
+      (throw (ex-info (str "Invalid config: " (str/join "; " problems)) {:problems problems}))
+      cfg)))
+
+(defn load-config [state]
+  (let [f (config-file state)]
+    (when (fs/exists? f)
+      (validate (read-string (slurp f))))))
+
+(defn save-config [state cfg]
+  (fs/create-dirs state)
+  (spit (config-file state) (pr-str (validate cfg)))
+  cfg)
+
+(defn context
+  "The jj context (see jj.clj) for a project: {:repo :trunk}."
+  [repo cfg]
+  {:repo repo :trunk (:trunk cfg)})
+(ns compositor.store
+  "Session-record persistence. Authoritative only for what the repo can't know:
+   intent text, the short human id, tmux window names, state-machine timestamps
+   (review §5). `:applied` and conflict info are derived caches — reconcile.clj
+   recomputes them from the repo.
+
+   M0–M1: a single EDN file guarded by an agent-serialized atom, so the store
+   has no external dependency and no pod download on the critical path. The
+   read-state/write-state boundary is the seam it swaps across to the
+   pod-babashka-go-sqlite3 pod at M2, with no caller changes."
+  (:require [babashka.fs :as fs]
+            [clojure.edn :as edn]
+            [compositor.config :as config]))
+
+;; A store value: {:next-id 1 :sessions {1 {..session..}}}
+(def ^:private empty-store {:next-id 1 :sessions {}})
+
+(defn open
+  "Open (or create) the store for a project state dir. Returns a handle."
+  [state]
+  (let [f     (config/state-file state)
+        init  (if (fs/exists? f) (edn/read-string (slurp f)) empty-store)]
+    (fs/create-dirs state)
+    {:file f :cache (atom init)}))
+
+(defn- persist! [{:keys [file cache]}]
+  (spit file (pr-str @cache))
+  @cache)
+
+(defn sessions [store] (vals (:sessions @(:cache store))))
+(defn session  [store id] (get-in @(:cache store) [:sessions id]))
+
+(defn add-session!
+  "Create a session record from a partial map, assigning the next short id.
+   Returns the stored session."
+  [store session]
+  (let [{:keys [cache]} store
+        s (swap! cache
+                 (fn [st]
+                   (let [id (:next-id st)]
+                     (-> st
+                         (assoc-in [:sessions id] (assoc session :id id))
+                         (assoc :next-id (inc id))))))]
+    (persist! store)
+    (get-in s [:sessions (dec (:next-id s))])))
+
+(defn update-session!
+  "Apply `f` to session `id` (f session -> session), persist, return it."
+  [store id f]
+  (let [st (swap! (:cache store) update-in [:sessions id] f)]
+    (persist! store)
+    (get-in st [:sessions id])))
+
+(defn remove-session!
+  [store id]
+  (swap! (:cache store) update :sessions dissoc id)
+  (persist! store))
+
+(defn applied-sessions
+  "Live sessions currently applied to the megamerge (a derived view)."
+  [store]
+  (filter :applied (sessions store)))
+(ns compositor.jj
+  "The single contract with jujutsu. Everything that touches the repo goes
+   through here.
+
+   Two non-negotiable rules from the design review (docs/REVIEW.md):
+     - Never scrape human-readable output. Use `-T` templates that emit JSON,
+       parsed here into Clojure data. (F-notes and §2.4 of the spec.)
+     - Never rewrite trunk. Every invocation passes
+       immutable_heads() = the trunk bookmark, so `absorb`/`describe`/`squash`
+       physically cannot rewrite landed history (review F3).
+
+   Concurrency: the daemon funnels *all* jj calls through one channel (`queue`
+   / `submit`) so two writes never race. Because there is exactly one consumer
+   thread, work is serialized with no lock and in FIFO order — that single
+   channel is the daemon's whole synchronization story (see
+   docs/concurrency-notes.md). One-shot CLI commands run on a single thread
+   already and may call `run`/`commits`/`change-id` directly."
+  (:require [babashka.process :as p]
+            [cheshire.core :as json]
+            [clojure.core.async :as async]
+            [clojure.string :as str]))
+
+;; ── context ──────────────────────────────────────────────────────────────
+;; A ctx is {:repo "/abs/path/to/repo" :trunk "main"}. `:trunk` drives the
+;; immutability guard; `:repo` is the default working directory for calls.
+
+(defn- immutable-config [{:keys [trunk]}]
+  ;; Passed as two argv elements — no shell in between, so no quoting games.
+  (when trunk
+    ["--config" (str "revset-aliases.\"immutable_heads()\"=present(" trunk ")")]))
+
+(defn- base-args [ctx]
+  (into ["--no-pager" "--color" "never"] (immutable-config ctx)))
+
+;; ── raw invocation ───────────────────────────────────────────────────────
+
+(defn run
+  "Run jj in `ctx`'s repo (or `:dir` override). Returns {:out :err :exit}.
+   Throws ex-info on nonzero exit unless `:check?` false is passed — some jj
+   commands report expected non-success (e.g. probing a stale workspace)."
+  [ctx args & {:keys [dir check?] :or {check? true}}]
+  (let [res (apply p/shell
+                   {:out :string :err :string :continue true
+                    :dir (or dir (:repo ctx))}
+                   (into ["jj"] (concat (base-args ctx) args)))]
+    (when (and check? (not (zero? (:exit res))))
+      (throw (ex-info (str "jj failed: jj " (str/join " " args))
+                      {:exit (:exit res) :err (:err res) :args (vec args)})))
+    res))
+
+(defn out
+  "Trimmed stdout of a jj call, or nil if blank."
+  [ctx args & opts]
+  (-> (apply run ctx args opts) :out str/trim not-empty))
+
+;; ── templates → data ─────────────────────────────────────────────────────
+
+(def ^:private commit-template
+  ;; Emits one JSON object per commit. Verified against jj 0.43 that
+  ;; description.escape_json() yields a fully-quoted, escaped JSON string.
+  (str "\"{\""
+       " ++ \"\\\"change_id\\\":\\\"\" ++ change_id.short() ++ \"\\\",\""
+       " ++ \"\\\"commit_id\\\":\\\"\" ++ commit_id.short() ++ \"\\\",\""
+       " ++ \"\\\"description\\\":\" ++ description.escape_json() ++ \",\""
+       " ++ \"\\\"conflict\\\":\" ++ if(conflict,\"true\",\"false\") ++ \",\""
+       " ++ \"\\\"empty\\\":\" ++ if(empty,\"true\",\"false\") ++ \",\""
+       " ++ \"\\\"parents\\\":[\" ++ parents.map(|c| \"\\\"\" ++ c.change_id().short() ++ \"\\\"\").join(\",\") ++ \"]\""
+       " ++ \"}\\n\""))
+
+(defn commits
+  "All commits in `revset` as maps: {:change_id :commit_id :description
+   :conflict :empty :parents}. Descriptions are right-trimmed (jj stores a
+   trailing newline). The virtual root commit is excluded."
+  [ctx revset & {:keys [dir]}]
+  (->> (run ctx ["log" "-r" revset "--no-graph" "-T" commit-template] :dir dir)
+       :out
+       str/split-lines
+       (remove str/blank?)
+       (map #(json/parse-string % true))
+       (map #(update % :description (fnil str/trimr "")))
+       (remove #(= (:change_id %) "zzzzzzzzzzzz"))))   ; virtual root
+
+(defn commit
+  "The single commit at `revset`, or nil."
+  [ctx revset & opts]
+  (first (apply commits ctx revset opts)))
+
+(defn change-id
+  "The change id at `revset` (must resolve to exactly one commit), or nil."
+  [ctx revset & {:keys [dir]}]
+  (out ctx ["log" "-r" revset "--no-graph" "-T" "change_id"] :dir dir))
+
+(defn conflicted?
+  "True if the commit at `revset` records a conflict. This is the daemon's
+   gate before ever materializing the composite (review F6)."
+  [ctx revset & {:keys [dir]}]
+  (= "1" (out ctx ["log" "-r" revset "--no-graph" "-T" "if(conflict,\"1\",\"0\")"]
+              :dir dir)))
+
+(defn conflicted-files
+  "File paths with recorded conflicts at `revset` (from `jj resolve --list`).
+   Empty when clean. Used to attribute a collision to sessions (review F12)."
+  [ctx revset & {:keys [dir]}]
+  (let [{:keys [out exit]} (run ctx ["resolve" "--list" "-r" revset]
+                                :dir dir :check? false)]
+    ;; exit is nonzero when there is nothing to resolve; treat as empty.
+    (if (zero? exit)
+      (->> out str/split-lines (remove str/blank?)
+           (keep #(first (str/split % #"\s+"))))
+      [])))
+
+;; ── operations (thin; sequences live in graph.clj / session.clj) ──────────
+
+(defn git-init      [ctx]            (run ctx ["git" "init" "--colocate"]))
+(defn describe      [ctx rev msg & {:keys [dir]}]
+  (run ctx ["describe" "-r" rev "-m" msg] :dir dir))
+(defn new-commit
+  "Create a commit with the given parents; return its change id. `--no-edit`
+   keeps every workspace's @ where it is (review: daemon must never move @s)."
+  [ctx parents msg]
+  (let [res (run ctx (into ["new" "--no-edit" "-m" msg] parents))
+        ;; jj prints \"Created new commit <hash>\"; we resolve the change id
+        ;; of the commit we just described rather than parse the hash.
+        m   (re-find #"Created new commit (\S+)" (str (:out res) (:err res)))]
+    (when (second m)
+      (change-id ctx (second m)))))
+(defn rebase        [ctx src dests]
+  (run ctx (into ["rebase" "-s" src] (mapcat (fn [d] ["-d" d]) dests))))
+(defn abandon       [ctx rev]        (run ctx ["abandon" rev]))
+(defn bookmark-move [ctx name to]    (run ctx ["bookmark" "move" name "--to" to "--allow-backwards"]))
+(defn bookmark-create [ctx name rev] (run ctx ["bookmark" "create" name "-r" rev]))
+(defn absorb        [ctx & {:keys [dir]}] (run ctx ["absorb"] :dir dir))
+(defn op-restore    [ctx op-id]      (run ctx ["op" "restore" op-id]))
+
+;; ── workspaces ────────────────────────────────────────────────────────────
+
+(defn workspace-add
+  "Add a workspace named `wname` rooted at `path`, its @ a fresh child of
+   `rev`. Returns the change id of that new working-copy commit — this is the
+   session's stable primary key (review F1)."
+  [ctx wname path rev]
+  (run ctx ["workspace" "add" "--name" wname (str path) "--revision" rev])
+  (change-id ctx (str wname "@")))
+
+(defn workspace-forget [ctx wname]   (run ctx ["workspace" "forget" wname]))
+
+(defn snapshot!
+  "Force a snapshot of the workspace at `dir` by running a no-op `jj status`
+   there. jj amends that workspace's @ and auto-rebases its descendants (the
+   megamerge). Retries once through `update-stale` if the copy is stale."
+  [ctx dir]
+  (let [{:keys [exit err]} (run ctx ["status"] :dir dir :check? false)]
+    (when (and (not (zero? exit)) (str/includes? (str err) "stale"))
+      (run ctx ["workspace" "update-stale"] :dir dir :check? false)
+      (run ctx ["status"] :dir dir :check? false))))
+
+(defn update-stale
+  "Materialize the current commit into the workspace at `dir`. Safe to call
+   when not stale (jj no-ops). This is how the composite reaches the dev
+   server's disk — no file-copy code anywhere (spec §7)."
+  [ctx dir]
+  (run ctx ["workspace" "update-stale"] :dir dir :check? false))
+
+;; ── serialized queue: the daemon's one synchronization primitive ──────────
+
+(defn queue
+  "Start a single-consumer jj queue. Returns {:submit fn :stop fn}.
+
+   `submit` takes a thunk (usually a call into this namespace), runs it on the
+   one consumer thread, and returns its value — rethrowing any exception on
+   the calling thread. One consumer ⇒ every jj mutation is serialized with no
+   lock to acquire or forget, and FIFO by construction. The composite can
+   never be written mid-rewrite because the write and the rewrite are the same
+   queue's items, run one at a time."
+  []
+  (let [ch (async/chan 1024)]
+    (async/thread
+      (loop []
+        (when-let [[thunk p] (async/<!! ch)]
+          (deliver p (try {:val (thunk)} (catch Throwable t {:ex t})))
+          (recur))))
+    {:ch ch
+     :submit (fn [thunk]
+               (let [p (promise)]
+                 (async/>!! ch [thunk p])
+                 (let [{:keys [val ex]} @p]
+                   (if ex (throw ex) val))))
+     :stop (fn [] (async/close! ch))}))
+(ns compositor.graph
+  "The composite: one megamerge commit whose parents are trunk + every applied
+   session, with the dev workspace's @ (SCRATCH) as its child. Created once at
+   init and mutated in place forever via `jj rebase -s` — never recreated, so
+   its change id is stable (review F2). Toggling a session on/off is just a new
+   parent set. The dev workspace's `update-stale` is the only thing that writes
+   the composite to disk (spec §7).
+
+   Every fn takes a `proj` map: {:ctx :cfg :store :state}. `:ctx` is the jj
+   context, `:state` the project state dir."
+  (:require [compositor.jj :as jj]
+            [compositor.store :as store]
+            [compositor.config :as config]
+            [babashka.fs :as fs]))
+
+(defn megamerge-id
+  "Stable change id of the megamerge. Stored at init; falls back to the revset
+   `dev@-` (parent of the scratch working copy), which also always resolves
+   to it."
+  [{:keys [ctx store]}]
+  (or (:megamerge @(:cache store))
+      (jj/change-id ctx "dev@-")))
+
+(defn initialized?
+  "Has init! already run for this project? (megamerge recorded + dev workspace
+   on disk). A partial state between the two is repaired by reconcile, not by
+   re-running init!."
+  [{:keys [store state]}]
+  (boolean (and (:megamerge @(:cache store))
+                (fs/exists? (config/dev-ws-dir state)))))
+
+(defn init!
+  "Create the megamerge (parented on trunk only) and the dev workspace whose @
+   is its scratch child. Returns the megamerge change id, recorded in the store."
+  [{:keys [ctx cfg store state]}]
+  (let [trunk (:trunk cfg)
+        mm    (jj/new-commit ctx [trunk] "compositor: composite")
+        devwc (config/dev-ws-dir state)]
+    (fs/create-dirs (config/ws-root state))
+    ;; dev workspace @ is the auto-created empty child of the megamerge = SCRATCH
+    (jj/workspace-add ctx "dev" devwc mm)
+    (swap! (:cache store) assoc :megamerge mm)
+    (spit (config/state-file state) (pr-str @(:cache store)))
+    mm))
+
+(defn applied-parents
+  "The megamerge's parent set: trunk + each applied session's change id."
+  [{:keys [cfg store]}]
+  (into [(:trunk cfg)] (map :change-id (store/applied-sessions store))))
+
+(defn rebuild!
+  "Re-point the megamerge at the current applied set (in place, id-stable).
+   Moves scratch/dev@ along automatically. Returns {:megamerge id
+   :conflicted? bool}. Does NOT touch the dev workspace on disk — that's
+   `materialize!`, gated on conflict (review F6)."
+  [{:keys [ctx] :as proj}]
+  (let [mm (megamerge-id proj)]
+    (jj/rebase ctx mm (applied-parents proj))
+    {:megamerge mm :conflicted? (jj/conflicted? ctx mm)}))
+
+(defn materialize!
+  "Write the composite to the dev workspace so the dev server's hot reload
+   fires — but ONLY if the megamerge is conflict-free. A conflicted composite
+   must never be snapshotted or its markers become literal source (review F6);
+   we leave the last good composite on disk and let the caller surface the
+   collision. Returns {:materialized? bool :conflicted? bool}."
+  [{:keys [ctx state] :as proj}]
+  (let [mm (megamerge-id proj)
+        conflicted? (jj/conflicted? ctx mm)]
+    (if conflicted?
+      {:materialized? false :conflicted? true}
+      (do (jj/update-stale ctx (config/dev-ws-dir state))
+          {:materialized? true :conflicted? false}))))
+
+(defn refresh-then-materialize!
+  "The daemon's composite step: rebuild the parent set, then materialize if
+   clean. Returns the merged result map."
+  [proj]
+  (merge (rebuild! proj) (materialize! proj)))
+
+(defn collisions
+  "Map of conflicted file -> ids of sessions whose touched-file set includes
+   it. Cheap attribution for a badge (review F12): intersect `jj resolve
+   --list` with each session's cached :files-touched."
+  [{:keys [ctx store] :as proj}]
+  (let [files (jj/conflicted-files ctx (megamerge-id proj))]
+    (into {}
+          (for [f files]
+            [f (->> (store/sessions store)
+                    (filter #(some #{f} (:files-touched %)))
+                    (map :id))]))))
+(ns compositor.tmux
+  "tmux driver on a dedicated socket (`tmux -L compositor` by default). tmux is
+   the pty host and the supervisor: window 0 = daemon, window 1 = dev server,
+   sessions get windows 2+. We never render terminal cells — the user attaches
+   with their own terminal (spec §3). Always socket-scoped so we never collide
+   with the user's own tmux or nest inside it (review §12)."
+  (:require [babashka.process :as p]
+            [clojure.string :as str]))
+
+;; The compositor's own tmux session name (inside the -L compositor socket).
+(def session-name "compositor")
+
+(defn- base
+  "Split the configured mux string (e.g. \"tmux -L compositor\") into argv."
+  [cfg] (str/split (:mux cfg "tmux -L compositor") #"\s+"))
+
+(defn- tmux
+  [cfg args & {:keys [check?] :or {check? true}}]
+  (let [res (apply p/shell {:out :string :err :string :continue true}
+                   (concat (base cfg) args))]
+    (when (and check? (not (zero? (:exit res))))
+      (throw (ex-info (str "tmux failed: " (str/join " " args))
+                      {:exit (:exit res) :err (:err res)})))
+    res))
+
+(defn running?
+  "Is the compositor tmux session up?"
+  [cfg]
+  (zero? (:exit (tmux cfg ["has-session" "-t" session-name] :check? false))))
+
+(defn ensure-session
+  "Create the compositor session (detached) with a first window if absent."
+  [cfg {:keys [window dir cmd]}]
+  (when-not (running? cfg)
+    (tmux cfg (cond-> ["new-session" "-d" "-s" session-name "-n" (or window "daemon")]
+                dir (into ["-c" dir])
+                cmd (into [cmd])))))
+
+(defn new-window
+  "Open a window named `wname` in `dir` running `cmd`. `cmd` is a single argv
+   string passed to the shell tmux spawns; the agent's initial prompt travels
+   as part of `cmd` (argv), never via send-keys (review F9)."
+  [cfg {:keys [wname dir cmd]}]
+  (tmux cfg (cond-> ["new-window" "-t" session-name "-n" wname]
+              dir (into ["-c" dir])
+              cmd (into [cmd]))))
+
+(defn kill-window [cfg wname]
+  (tmux cfg ["kill-window" "-t" (str session-name ":" wname)] :check? false))
+
+(defn send-text
+  "Type literal text into a window then Enter. Reserved for send-back, where a
+   human is watching — not for the opening prompt (review F9). `-l` keeps text
+   literal so quotes/newlines aren't reinterpreted."
+  [cfg wname text]
+  (tmux cfg ["send-keys" "-t" (str session-name ":" wname) "-l" text])
+  (tmux cfg ["send-keys" "-t" (str session-name ":" wname) "Enter"]))
+
+(defn list-windows
+  "Window names currently in the compositor session."
+  [cfg]
+  (let [{:keys [out exit]} (tmux cfg ["list-windows" "-t" session-name
+                                      "-F" "#{window_name}"] :check? false)]
+    (if (zero? exit) (remove str/blank? (str/split-lines out)) [])))
+
+(defn window-activity
+  "Seconds since last activity in `wname`, or nil. Feeds the quiescence
+   fallback for agents without a done-hook (review F8)."
+  [cfg wname]
+  (let [{:keys [out exit]} (tmux cfg ["display-message" "-p" "-t"
+                                      (str session-name ":" wname)
+                                      "#{window_activity}"] :check? false)]
+    (when (zero? exit)
+      (some-> out str/trim not-empty parse-long))))
+(ns compositor.session
+  "Session lifecycle: create / toggle / keep / drop. A session is exactly one
+   jj change (its change id is the primary key) living in its own workspace off
+   clean trunk, with an agent CLI in its own tmux window. The corrected jj
+   recipes here match docs/PLAN.md §4 and were shell-validated in
+   docs/experiments/verify-jj-claims.sh before this code existed.
+
+   Every fn takes the `proj` map {:ctx :cfg :store :state}."
+  (:require [compositor.jj :as jj]
+            [compositor.tmux :as tmux]
+            [compositor.graph :as graph]
+            [compositor.store :as store]
+            [compositor.config :as config]
+            [babashka.process :as p]
+            [babashka.fs :as fs]
+            [clojure.string :as str]))
+
+;; ── helpers ────────────────────────────────────────────────────────────────
+
+(defn- sh-quote
+  "POSIX single-quote a string so it survives the shell tmux spawns the agent
+   through — the safe alternative to send-keys for the opening prompt (F9)."
+  [s] (str "'" (str/replace s "'" "'\\''") "'"))
+
+(defn- render-agent-cmd [cfg intent]
+  (str/replace (:agent-cmd cfg) "{prompt}" (sh-quote intent)))
+
+(defn- glob->regex
+  "Translate a small glob (**, *, literal segments) into an anchored regex.
+   ** crosses directory separators; * does not."
+  [g]
+  (let [escaped (str/replace g #"[.+^${}()|\[\]\\]" "\\\\$0")   ; escape regex meta, keep * /
+        re (-> escaped
+               (str/replace "**/" " A ")
+               (str/replace "**"  " B ")
+               (str/replace "*"   "[^/]*")
+               (str/replace " A " "(.*/)?")
+               (str/replace " B " ".*"))]
+    (re-pattern (str "^" re "$"))))
+
+(defn- matches-any-glob? [globs path]
+  (boolean (some #(re-matches (glob->regex %) path) globs)))
+
+(defn files-touched
+  "Paths a session's change touches (cached on every snapshot for collision
+   attribution, review F12)."
+  [ctx change-id]
+  (->> (jj/run ctx ["diff" "-r" change-id "--name-only"] :check? false)
+       :out (#(or % "")) str/split-lines (remove str/blank?) vec))
+
+(defn- world-cleanup!
+  "Tear down a session's workspace + tmux window (no store mutation — caller
+   owns the record). Order-independent and best-effort."
+  [{:keys [ctx cfg]} session]
+  (when-let [w (:tmux-window session)] (tmux/kill-window cfg w))
+  (jj/workspace-forget ctx (str "s" (:id session)))
+  (when-let [wsp (:workspace session)] (fs/delete-tree wsp)))
+
+;; ── create ─────────────────────────────────────────────────────────────────
+
+(defn create!
+  "Spawn a new session for `intent`. The record is written first (crash-safe:
+   reconcile can clean a drafting session with no workspace), then workspace +
+   agent window, then it's applied to the composite. Returns the session."
+  [{:keys [ctx cfg store state] :as proj} intent]
+  (let [s0  (store/add-session! store {:intent intent :state "drafting"
+                                       :applied false :change-id nil})
+        sid (:id s0)
+        sn  (str "s" sid)
+        wsp (config/ws-dir state sid)
+        cid (jj/workspace-add ctx sn wsp (:trunk cfg))]     ; @ = the session commit
+    (jj/describe ctx (str sn "@") intent :dir wsp)
+    (when-let [w (:warmup-cmd cfg)]                         ; warm deps/.env (§12)
+      (p/shell {:dir wsp :out :inherit :err :inherit :continue true} "bash" "-c" w))
+    (tmux/new-window cfg {:wname sn :dir wsp                 ; real agent, prompt as argv (F9)
+                          :cmd (render-agent-cmd cfg intent)})
+    (let [files (files-touched ctx cid)
+          excl  (boolean (some (partial matches-any-glob? (:exclusive-globs cfg)) files))
+          s     (store/update-session!
+                 store sid
+                 #(assoc % :change-id cid :state "running" :applied true
+                           :tmux-window sn :workspace wsp
+                           :files-touched files :exclusive excl))]
+      (graph/refresh-then-materialize! proj)
+      s)))
+
+;; ── toggle ───────────────────────────────────────────────────────────────────
+
+(defn toggle!
+  "Apply/unapply a session, then rebuild+materialize. Exclusive sessions can
+   only be applied alone (spec §9): applying an exclusive one unapplies the
+   rest; applying a normal one unapplies any exclusive one."
+  [{:keys [store] :as proj} id]
+  (let [s (store/session store id)]
+    (when-not s (throw (ex-info (str "No session " id) {:id id})))
+    (let [now-applied (not (:applied s))]
+      (when now-applied
+        (doseq [o (store/applied-sessions store)
+                :when (or (:exclusive s) (:exclusive o))
+                :when (not= (:id o) id)]
+          (store/update-session! store (:id o) #(assoc % :applied false))))
+      (store/update-session! store id #(assoc % :applied now-applied))
+      (assoc (graph/refresh-then-materialize! proj) :applied now-applied))))
+
+;; ── drop ─────────────────────────────────────────────────────────────────────
+
+(defn drop!
+  "Abandon a session and snap the composite back (spec §6). Removes it from the
+   applied set and rebuilds before abandoning so the megamerge never references
+   an abandoned change."
+  [{:keys [ctx store] :as proj} id]
+  (let [s (store/session store id)]
+    (when-not s (throw (ex-info (str "No session " id) {:id id})))
+    (store/remove-session! store id)
+    (graph/rebuild! proj)
+    (jj/abandon ctx (:change-id s))
+    (world-cleanup! proj s)
+    (graph/materialize! proj)
+    {:dropped id}))
+
+;; ── keep ─────────────────────────────────────────────────────────────────────
+
+(defn keep!
+  "Land a session on trunk. Gated: refuse to promote a conflicted take to
+   'what's live' (review F4); rebase every surviving live session onto the new
+   trunk explicitly (review F5) and re-materialize their workspaces (F7).
+   Returns {:kept id :conflicted-survivors [ids]} or throws {:collides id}."
+  [{:keys [ctx cfg store] :as proj} id]
+  (let [s   (store/session store id)
+        _   (when-not s (throw (ex-info (str "No session " id) {:id id})))
+        cid (:change-id s)]
+    ;; 1. rebase onto trunk (usually a no-op) and GATE on conflict
+    (jj/rebase ctx cid [(:trunk cfg)])
+    (when (jj/conflicted? ctx cid)
+      (throw (ex-info "This take collides with what's live — send it back to its agent first."
+                      {:collides id})))
+    ;; 2. move trunk to the kept change; 3. drop the kept record (now in trunk)
+    (jj/bookmark-move ctx (:trunk cfg) cid)
+    (store/remove-session! store id)
+    ;; 4. rebase every survivor onto the new trunk, one command each (F5),
+    ;;    re-materialize each workspace immediately (F7), collect collisions
+    (let [survivors
+          (doall
+           (for [o (store/sessions store)]
+             (do (jj/rebase ctx (:change-id o) [(:trunk cfg)])
+                 (let [conf? (jj/conflicted? ctx (:change-id o))]
+                   (store/update-session! store (:id o)
+                                          #(assoc % :state (if conf? "needs-rebase" "running")))
+                   (jj/update-stale ctx (:workspace o))
+                   (when conf? (:id o))))))]
+      ;; 5. rebuild + materialize — byte-identical composite => visual no-op (§1)
+      (graph/refresh-then-materialize! proj)
+      ;; 6. tear down the kept session's world
+      (world-cleanup! proj s)
+      {:kept id :conflicted-survivors (vec (remove nil? survivors))})))
+(ns compositor.daemon
+  "The daemon: the small heart of the app (spec §7). Runs in tmux window 0.
+
+   Concurrency model (docs/concurrency-notes.md): one jj queue is the only
+   synchronization primitive. Three kinds of thread feed it:
+     - the socket accept loop (one thread per client connection),
+     - the watch loop (polls session workspaces, debounces, submits snapshots),
+   and both funnel every repo mutation through `(submit thunk)`, which runs on
+   the single jj-consumer thread. Serialization falls out of single-consumer —
+   no lock, FIFO order — so the composite is never written mid-rewrite.
+
+   Discipline: outer threads call `submit`; the submitted thunk does the whole
+   operation by calling session/graph directly. Thunks must never call submit
+   (that would deadlock the consumer on itself)."
+  (:require [compositor.jj :as jj]
+            [compositor.graph :as graph]
+            [compositor.session :as session]
+            [compositor.store :as store]
+            [compositor.config :as config]
+            [clojure.core.async :as async]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str])
+  (:import [java.net ServerSocket Socket InetAddress]
+           [java.io File]))
+
+(defn- log!
+  "Append a timestamped line to daemon.log — tmux window 0 closes when the
+   daemon dies, so the log file is where post-mortems live."
+  [{:keys [state]} & parts]
+  (try
+    (spit (config/log-file state)
+          (str (java.time.Instant/now) " " (str/join " " parts) "\n")
+          :append true)
+    (catch Throwable _)))
+
+;; ── watch loop (M1 polling; upgrades to the fswatcher pod later) ────────────
+
+(def ^:private ignored-dirs #{".jj" ".git" "node_modules" ".next" "dist"
+                              "target" ".turbo" "build" ".parcel-cache"})
+
+(defn- fingerprint
+  "Max last-modified millis under dir, skipping VCS/build dirs. A cheap change
+   detector; the fswatcher pod replaces this when github is reachable."
+  [dir]
+  (loop [stack (list (io/file dir)) mx 0]
+    (if-let [^File f (first stack)]
+      (let [stack (rest stack)]
+        (cond
+          (and (.isDirectory f) (ignored-dirs (.getName f))) (recur stack mx)
+          (.isDirectory f) (recur (into stack (or (.listFiles f) [])) mx)
+          :else (recur stack (max mx (.lastModified f)))))
+      mx)))
+
+(defn- snapshot-and-compose!
+  "Runs on the jj-consumer thread (via submit): snapshot the session workspace,
+   refresh its touched-files cache, then rebuild + materialize the composite."
+  [{:keys [ctx store] :as proj} session]
+  (jj/snapshot! ctx (:workspace session))
+  (let [files (session/files-touched ctx (:change-id session))]
+    (store/update-session! store (:id session) #(assoc % :files-touched files)))
+  (graph/refresh-then-materialize! proj))
+
+(defn- start-watch!
+  "Poll running sessions; on a workspace that changed and then went quiet for
+   `debounce` ms, submit a snapshot+compose. Returns a stop! fn."
+  [{:keys [store] :as proj} submit {:keys [poll debounce] :or {poll 250 debounce 500}}]
+  (let [running? (atom true)
+        fps      (atom {})]                         ; sid -> {:fp .. :dirty-at ..}
+    (async/thread
+      (while @running?
+        (doseq [s (filter #(= "running" (:state %)) (store/sessions store))]
+          (let [sid  (:id s)
+                fp   (fingerprint (:workspace s))
+                prev (get @fps sid)
+                now  (System/currentTimeMillis)]
+            (cond
+              (nil? prev)            (swap! fps assoc sid {:fp fp :dirty-at nil})
+              (not= fp (:fp prev))   (swap! fps assoc sid {:fp fp :dirty-at now})
+              (and (:dirty-at prev)
+                   (>= (- now (:dirty-at prev)) debounce))
+              (do (try (submit #(snapshot-and-compose! proj s))
+                       (catch Throwable t
+                         (store/update-session! store sid #(assoc % :last-error (ex-message t)))))
+                  (swap! fps assoc sid {:fp fp :dirty-at nil})))))
+        (Thread/sleep poll)))
+    (fn [] (reset! running? false))))
+
+;; ── request handling ─────────────────────────────────────────────────────────
+
+(defn- handle
+  "Dispatch one client request. Mutations go through `submit` so they serialize
+   with the watch loop's snapshots."
+  [proj submit {:keys [cmd args]}]
+  (try
+    (case cmd
+      "ping"   {:ok "pong"}
+      "ls"     {:ok (vec (sort-by :id (store/sessions (:store proj))))}
+      "status" {:ok {:sessions (vec (sort-by :id (store/sessions (:store proj))))
+                     :megamerge (graph/megamerge-id proj)
+                     :collisions (graph/collisions proj)}}
+      "new"    {:ok (submit #(session/create! proj (first args)))}
+      "toggle" {:ok (submit #(session/toggle! proj (parse-long (str (first args)))))}
+      "keep"   {:ok (submit #(session/keep!  proj (parse-long (str (first args)))))}
+      "drop"   {:ok (submit #(session/drop!  proj (parse-long (str (first args)))))}
+      {:error (str "unknown command: " cmd)})
+    (catch Throwable t
+      (log! proj "ERROR" cmd "→" (ex-message t))
+      {:error (ex-message t) :data (ex-data t)})))
+
+(defn- serve!
+  "Bind a localhost TCP socket, write the chosen port to daemon.port, and
+   accept connections forever (each on its own thread). Returns a stop! fn."
+  [{:keys [state] :as proj} submit]
+  (let [ss   (ServerSocket. 0 50 (InetAddress/getByName "127.0.0.1"))
+        port (.getLocalPort ss)]
+    (spit (config/port-file state) (str port))
+    (async/thread
+      (try
+        (loop []
+          (let [sock (.accept ss)]
+            (async/thread
+              (with-open [^Socket s sock]
+                (let [in  (io/reader s)
+                      out (io/writer s)
+                      req (edn/read-string (.readLine in))
+                      res (handle proj submit req)]
+                  (.write out (pr-str res)) (.write out "\n") (.flush out)))))
+          (recur))
+        (catch java.net.SocketException _ :closed)))    ; ss closed on stop
+    {:port port :stop! (fn [] (.close ss))}))
+
+;; ── lifecycle ────────────────────────────────────────────────────────────────
+
+(defn start
+  "Start the daemon and block (it is `comp _daemon`, foreground in window 0).
+   Reconcile-on-boot (review F10) lands here at M2; for M1 the store is
+   trusted as-is."
+  [proj]
+  (try
+    (let [{:keys [submit stop]} (jj/queue)
+          {:keys [port stop!]}  (serve! proj submit)
+          stop-watch            (start-watch! proj submit {})]
+      (println (str "compositor daemon up on 127.0.0.1:" port
+                    "  (attach: tmux -L compositor attach)"))
+      (log! proj "daemon up on port" (str port))
+      (.addShutdownHook (Runtime/getRuntime)
+                        (Thread. ^Runnable (fn [] (stop-watch) (stop!) (stop))))
+      @(promise))                                       ; block forever
+    (catch Throwable t
+      (log! proj "daemon crashed:" (ex-message t) (pr-str (ex-data t)))
+      (throw t))))
+(ns compositor.main
+  "CLI entry + dispatch. `comp <cmd>`:
+     init                     set up the project, launch daemon + dev server
+     new \"<intent>\"           spawn a session (agent in its own window)
+     ls                       list sessions
+     toggle <id>              apply/unapply — the app changes under your cursor
+     keep <id>                land it on trunk
+     drop <id>                abandon it
+     app                      open the stage in the browser
+     _daemon                  (internal) run the daemon loop
+
+   Mutating commands go over the daemon socket so they serialize with the watch
+   loop. `ls`/`app` are the exceptions: `ls` reads the socket too (single source
+   of truth is the running daemon); `app` and `init` are local."
+  (:require [compositor.config :as config]
+            [compositor.store :as store]
+            [compositor.jj :as jj]
+            [compositor.tmux :as tmux]
+            [compositor.graph :as graph]
+            [compositor.daemon :as daemon]
+            [babashka.fs :as fs]
+            [babashka.process :as p]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
+            [clojure.java.io :as io])
+  (:import [java.net Socket]))
+
+(defn- load-proj
+  "Build the {:ctx :cfg :store :state} map for the repo containing cwd."
+  []
+  (let [repo  (config/repo-root)
+        state (config/state-root repo)
+        cfg   (or (config/load-config state)
+                  (throw (ex-info "Not initialized here — run `comp init`." {:repo repo})))]
+    {:ctx (config/context repo cfg) :cfg cfg
+     :store (store/open state) :state state :repo repo}))
+
+;; ── client transport ─────────────────────────────────────────────────────────
+
+(defn- send-daemon [state req]
+  (let [pf (config/port-file state)]
+    (when-not (fs/exists? pf)
+      (throw (ex-info "Daemon not running (no daemon.port). Run `comp init`." {})))
+    (let [port (parse-long (str/trim (slurp pf)))]
+      (with-open [sock (Socket. "127.0.0.1" (int port))]
+        (let [out (io/writer sock) in (io/reader sock)]
+          (.write out (pr-str req)) (.write out "\n") (.flush out)
+          (edn/read-string (.readLine in)))))))
+
+(defn- reply! [{:keys [ok error]}]
+  (if error
+    (binding [*out* *err*] (println "✗" error) (System/exit 1))
+    (do (when (some? ok) (prn ok)) ok)))
+
+;; ── init ─────────────────────────────────────────────────────────────────────
+
+(defn- sh-quote [s] (str "'" (str/replace s "'" "'\\''") "'"))
+
+(defn- daemon-cmd
+  "The shell command tmux window 0 runs. Resolved from how *this* process was
+   invoked, so `comp init` works from an install and from a source checkout
+   alike: explicit :daemon-cmd config beats `comp` on PATH (bbin/Homebrew),
+   beats the uberscript we're running from, beats `bb --config <bb.edn>` (a
+   source checkout)."
+  [cfg]
+  (or (:daemon-cmd cfg)
+      (when (fs/which "comp") "comp _daemon")
+      (when-let [f (System/getProperty "babashka.file")]
+        (str (sh-quote (str (fs/canonicalize f))) " _daemon"))
+      (when-let [c (System/getProperty "babashka.config")]
+        (str "bb --config " (sh-quote (str (fs/canonicalize c))) " comp _daemon"))
+      "comp _daemon"))
+
+(defn- check-gitignore
+  "Warn (don't fail) if build output / dev DB likely isn't ignored — jj would
+   snapshot it into the composite and warn on every large file (review F11)."
+  [repo]
+  (let [gi (fs/path repo ".gitignore")
+        txt (if (fs/exists? gi) (slurp (str gi)) "")
+        missing (remove #(str/includes? txt %) ["node_modules"])]
+    (when (seq missing)
+      (binding [*out* *err*]
+        (println "⚠ .gitignore may not cover:" (str/join ", " missing)
+                 "— build output can pollute the composite. Add it before heavy use.")))))
+
+(defn cmd-init [_args]
+  (let [repo  (config/repo-root)
+        state (config/state-root repo)
+        cfg   (config/save-config state (merge config/defaults (config/load-config state)))
+        ctx   (config/context repo cfg)
+        proj  {:ctx ctx :cfg cfg :store (store/open state) :state state :repo repo}]
+    (when-not (fs/exists? (fs/path repo ".jj"))
+      (jj/git-init ctx))
+    ;; persist immutability into repo config so the user's own jj is guarded too (F3)
+    (jj/run ctx ["config" "set" "--repo"
+                 "revset-aliases.\"immutable_heads()\"" (str "present(" (:trunk cfg) ")")]
+            :check? false)
+    (check-gitignore repo)
+    (when-not (graph/initialized? proj)               ; re-init = ensure up, not re-create
+      (graph/init! proj))
+    (tmux/ensure-session cfg {:window "daemon" :dir (:repo proj) :cmd (daemon-cmd cfg)})
+    (let [wins (set (tmux/list-windows cfg))]
+      (when-not (wins "daemon")
+        (tmux/new-window cfg {:wname "daemon" :dir (:repo proj) :cmd (daemon-cmd cfg)}))
+      (when-not (wins "dev")
+        (tmux/new-window cfg {:wname "dev" :dir (config/dev-ws-dir state)
+                              :cmd (:dev-server-cmd cfg)})))
+    (println (str "✓ Initialized. Daemon + dev server are running in " (:mux cfg) "."))
+    (println (str "  Attach:  " (:mux cfg) " attach"))
+    (println "  Then:    comp new \"add a dark mode toggle\"")))
+
+;; ── ls rendering ─────────────────────────────────────────────────────────────
+
+(defn- print-sessions [sessions]
+  (if (empty? sessions)
+    (println "(no sessions — `comp new \"...\"` to start one)")
+    (do
+      (printf "%-3s %-9s %-4s %-13s %s%n" "id" "state" "on?" "change" "intent")
+      (doseq [s sessions]
+        (let [c (:change-id s)]
+          (printf "%-3s %-9s %-4s %-13s %s%n"
+                  (:id s) (:state s) (if (:applied s) "▣" "☐")
+                  (if c (subs c 0 (min 12 (count c))) "-")
+                  (:intent s)))))))
+
+;; ── dispatch ─────────────────────────────────────────────────────────────────
+
+(defn -main [& args]
+  (let [[cmd & more] args]
+    (case cmd
+      "init"    (cmd-init more)
+      "_daemon" (daemon/start (load-proj))
+      "new"     (reply! (send-daemon (:state (load-proj)) {:cmd "new" :args [(str/join " " more)]}))
+      "ls"      (print-sessions (:ok (send-daemon (:state (load-proj)) {:cmd "ls"})))
+      "toggle"  (reply! (send-daemon (:state (load-proj)) {:cmd "toggle" :args (vec more)}))
+      "keep"    (reply! (send-daemon (:state (load-proj)) {:cmd "keep"   :args (vec more)}))
+      "drop"    (reply! (send-daemon (:state (load-proj)) {:cmd "drop"   :args (vec more)}))
+      "app"     (let [{:keys [cfg]} (load-proj)]
+                  (p/shell {:continue true} "bash" "-c" (:open-app-cmd cfg)))
+      (do (binding [*out* *err*]
+            (println "usage: comp <init|new|ls|toggle|keep|drop|app>"))
+          (System/exit 2)))))
+(ns user (:require [compositor.main])) (apply compositor.main/-main *command-line-args*)

@@ -10,6 +10,7 @@
 (def ^:private target "./compositor")
 
 (defn -main [& _]
+  (fs/delete-if-exists target)          ; bb uberscript refuses to overwrite
   (let [{:keys [exit err]}
         (p/shell {:out :string :err :string :continue true}
                  "bb" "uberscript" target "-m" "compositor.main")]

@@ -16,6 +16,8 @@ jj() { command jj --no-pager --color never \
          --config 'revset-aliases."immutable_heads()"="present(main)"' "$@"; }
 newid() { grep -oE 'Created new commit [a-z]+' | awk '{print $4}'; }
 wsat()  { ( cd "$1" && command jj --no-pager log -r @ --no-graph -T 'change_id.short()' ); }
+# portable sha256 (sha256sum on Linux, shasum on macOS); never empty on success
+hash16() { { command -v sha256sum >/dev/null && sha256sum || shasum -a 256; } | cut -c1-16; }
 FAIL=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS: $1"; else echo "  FAIL: $1 (got '$2' want '$3')"; FAIL=1; fi; }
 
@@ -67,14 +69,15 @@ echo "== comp keep 1: bookmark move + rebuild; composite byte-identical (§1)"
 # re-apply s2 first so keep has a survivor to rebase
 jj rebase -s "$MM" -d main -d "$S1" -d "$S2" >/dev/null 2>&1
 ( cd ../ws-dev && jj workspace update-stale >/dev/null 2>&1 )
-BEFORE=$( cd ../ws-dev && cat src/header.js src/footer.js | sha256sum | cut -c1-16 )
+BEFORE=$( cd ../ws-dev && cat src/header.js src/footer.js | hash16 )
+ck "composite hash captured" "$([ -n "$BEFORE" ] && echo ok)" "ok"
 # session/keep!: gate, bookmark move, rebase survivors, rebuild, materialize
 ck "kept take is conflict-free (gate passes)" "$(jj log -r "$S1" --no-graph -T 'if(conflict,"c","ok")')" "ok"
 jj bookmark move main --to "$S1" --allow-backwards >/dev/null 2>&1
 jj rebase -s "$S2" -d main >/dev/null 2>&1
 jj rebase -s "$MM" -d main -d "$S2" >/dev/null 2>&1
 ( cd ../ws-dev && jj workspace update-stale >/dev/null 2>&1 )
-AFTER=$( cd ../ws-dev && cat src/header.js src/footer.js | sha256sum | cut -c1-16 )
+AFTER=$( cd ../ws-dev && cat src/header.js src/footer.js | hash16 )
 ck "keep is a visual no-op" "$AFTER" "$BEFORE"
 
 echo "== conflict is data: two applied sessions change the same line; MM survives"

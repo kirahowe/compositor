@@ -24,6 +24,16 @@
   (:import [java.net ServerSocket Socket InetAddress]
            [java.io File]))
 
+(defn- log!
+  "Append a timestamped line to daemon.log — tmux window 0 closes when the
+   daemon dies, so the log file is where post-mortems live."
+  [{:keys [state]} & parts]
+  (try
+    (spit (config/log-file state)
+          (str (java.time.Instant/now) " " (str/join " " parts) "\n")
+          :append true)
+    (catch Throwable _)))
+
 ;; ── watch loop (M1 polling; upgrades to the fswatcher pod later) ────────────
 
 (def ^:private ignored-dirs #{".jj" ".git" "node_modules" ".next" "dist"
@@ -95,6 +105,7 @@
       "drop"   {:ok (submit #(session/drop!  proj (parse-long (str (first args)))))}
       {:error (str "unknown command: " cmd)})
     (catch Throwable t
+      (log! proj "ERROR" cmd "→" (ex-message t))
       {:error (ex-message t) :data (ex-data t)})))
 
 (defn- serve!
@@ -126,11 +137,16 @@
    Reconcile-on-boot (review F10) lands here at M2; for M1 the store is
    trusted as-is."
   [proj]
-  (let [{:keys [submit stop]} (jj/queue)
-        {:keys [port stop!]}  (serve! proj submit)
-        stop-watch            (start-watch! proj submit {})]
-    (println (str "compositor daemon up on 127.0.0.1:" port
-                  "  (attach: tmux -L compositor attach)"))
-    (.addShutdownHook (Runtime/getRuntime)
-                      (Thread. ^Runnable (fn [] (stop-watch) (stop!) (stop))))
-    @(promise)))                                        ; block forever
+  (try
+    (let [{:keys [submit stop]} (jj/queue)
+          {:keys [port stop!]}  (serve! proj submit)
+          stop-watch            (start-watch! proj submit {})]
+      (println (str "compositor daemon up on 127.0.0.1:" port
+                    "  (attach: tmux -L compositor attach)"))
+      (log! proj "daemon up on port" (str port))
+      (.addShutdownHook (Runtime/getRuntime)
+                        (Thread. ^Runnable (fn [] (stop-watch) (stop!) (stop))))
+      @(promise))                                       ; block forever
+    (catch Throwable t
+      (log! proj "daemon crashed:" (ex-message t) (pr-str (ex-data t)))
+      (throw t))))
