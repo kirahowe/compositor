@@ -17,6 +17,7 @@
             [compositor.session :as session]
             [compositor.store :as store]
             [compositor.config :as config]
+            [compositor.reconcile :as reconcile]
             [clojure.core.async :as async]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -69,7 +70,10 @@
         fps      (atom {})]                         ; sid -> {:fp .. :dirty-at ..}
     (async/thread
       (while @running?
-        (doseq [s (filter #(= "running" (:state %)) (store/sessions store))]
+        ;; watch every session that has a workspace — 'idle' agents may still
+        ;; be edited by the user, and snapshotting a conflicted take is safe
+        ;; (the megamerge gate is downstream, in materialize!)
+        (doseq [s (filter #(and (:workspace %) (:change-id %)) (store/sessions store))]
           (let [sid  (:id s)
                 fp   (fingerprint (:workspace s))
                 prev (get @fps sid)
@@ -88,6 +92,25 @@
 
 ;; ── request handling ─────────────────────────────────────────────────────────
 
+(defn- record-op!
+  "Remember the pre-command operation id so `comp undo` can restore to it.
+   Runs inside the submitted thunk, on the jj consumer thread, so the id is
+   exactly the state this command starts from."
+  [{:keys [ctx store]} cmd]
+  (store/set-last-op! store {:id (jj/current-op ctx) :cmd cmd
+                             :at (System/currentTimeMillis)}))
+
+(defn- undo!
+  "Restore to `op-id` (or the last recorded pre-command op), then reconcile —
+   every derived fact is recomputed from the restored repo (review F10)."
+  [{:keys [ctx store] :as proj} op-id]
+  (let [target (or op-id (:id (store/last-op store)))]
+    (when-not target
+      (throw (ex-info "Nothing to undo (no operation recorded)." {})))
+    (jj/op-restore ctx target)
+    (store/set-last-op! store nil)
+    (assoc (reconcile/reconcile! proj) :restored target)))
+
 (defn- handle
   "Dispatch one client request. Mutations go through `submit` so they serialize
    with the watch loop's snapshots."
@@ -98,11 +121,17 @@
       "ls"     {:ok (vec (sort-by :id (store/sessions (:store proj))))}
       "status" {:ok {:sessions (vec (sort-by :id (store/sessions (:store proj))))
                      :megamerge (graph/megamerge-id proj)
-                     :collisions (graph/collisions proj)}}
-      "new"    {:ok (submit #(session/create! proj (first args)))}
-      "toggle" {:ok (submit #(session/toggle! proj (parse-long (str (first args)))))}
-      "keep"   {:ok (submit #(session/keep!  proj (parse-long (str (first args)))))}
-      "drop"   {:ok (submit #(session/drop!  proj (parse-long (str (first args)))))}
+                     :collisions (graph/collisions proj)
+                     :last-op (store/last-op (:store proj))}}
+      "new"    {:ok (submit #(do (record-op! proj cmd)
+                                 (session/create! proj (first args))))}
+      "toggle" {:ok (submit #(do (record-op! proj cmd)
+                                 (session/toggle! proj (parse-long (str (first args))))))}
+      "keep"   {:ok (submit #(do (record-op! proj cmd)
+                                 (session/keep!  proj (parse-long (str (first args))))))}
+      "drop"   {:ok (submit #(do (record-op! proj cmd)
+                                 (session/drop!  proj (parse-long (str (first args))))))}
+      "undo"   {:ok (submit #(undo! proj (first args)))}
       {:error (str "unknown command: " cmd)})
     (catch Throwable t
       (log! proj "ERROR" cmd "→" (ex-message t))
@@ -134,16 +163,19 @@
 
 (defn start
   "Start the daemon and block (it is `comp _daemon`, foreground in window 0).
-   Reconcile-on-boot (review F10) lands here at M2; for M1 the store is
-   trusted as-is."
+   Reconciles before serving (review F10): a crash, a kill -9, or a jj undo
+   behind our back all land here, and the port file only appears once the
+   store again tells the truth."
   [proj]
   (try
     (let [{:keys [submit stop]} (jj/queue)
+          boot                  (submit #(reconcile/reconcile! proj))
           {:keys [port stop!]}  (serve! proj submit)
           stop-watch            (start-watch! proj submit {})]
       (println (str "compositor daemon up on 127.0.0.1:" port
                     "  (attach: tmux -L compositor attach)"))
       (log! proj "daemon up on port" (str port))
+      (log! proj "boot reconcile:" (pr-str boot))
       (.addShutdownHook (Runtime/getRuntime)
                         (Thread. ^Runnable (fn [] (stop-watch) (stop!) (stop))))
       @(promise))                                       ; block forever

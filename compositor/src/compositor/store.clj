@@ -27,6 +27,21 @@
   (spit file (pr-str @cache))
   @cache)
 
+(defn save!
+  "Persist the current cache. The public seam for graph/reconcile, which
+   update top-level keys (:megamerge, :last-op) in the cache directly."
+  [store] (persist! store) nil)
+
+(defn set-last-op!
+  "Record {:id opId :cmd name :at millis} — the pre-command operation `comp
+   undo` restores to. nil clears it (after an undo)."
+  [store op]
+  (swap! (:cache store) assoc :last-op op)
+  (persist! store)
+  op)
+
+(defn last-op [store] (:last-op @(:cache store)))
+
 (defn sessions [store] (vals (:sessions @(:cache store))))
 (defn session  [store id] (get-in @(:cache store) [:sessions id]))
 

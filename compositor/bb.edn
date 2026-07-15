@@ -33,6 +33,9 @@
   e2e         {:doc  "Live end-to-end: real daemon/tmux/dev server, fake agents (needs jj, tmux, python3, curl)"
                :task (shell "bash" "test/e2e.sh")}
 
+  recovery    {:doc  "M2 crash-recovery test: kill -9 + sabotage, reconcile repairs (same deps as e2e)"
+               :task (shell "bash" "test/recovery.sh")}
+
   lint        {:doc  "clj-kondo static analysis"
                :task (shell "clj-kondo" "--lint" "src" "test")}
 

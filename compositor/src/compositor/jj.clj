@@ -127,6 +127,11 @@
 (defn rebase        [ctx src dests]
   (run ctx (into ["rebase" "-s" src] (mapcat (fn [d] ["-d" d]) dests))))
 (defn abandon       [ctx rev]        (run ctx ["abandon" rev]))
+(defn current-op
+  "The repo's current operation id (short). Recorded before every mutating
+   command so `comp undo` can restore exactly the pre-command state."
+  [ctx]
+  (out ctx ["op" "log" "--no-graph" "-n" "1" "-T" "id.short(16)"]))
 (defn bookmark-move [ctx name to]    (run ctx ["bookmark" "move" name "--to" to "--allow-backwards"]))
 (defn bookmark-create [ctx name rev] (run ctx ["bookmark" "create" name "-r" rev]))
 (defn absorb        [ctx & {:keys [dir]}] (run ctx ["absorb"] :dir dir))

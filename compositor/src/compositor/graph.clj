@@ -40,7 +40,7 @@
     ;; dev workspace @ is the auto-created empty child of the megamerge = SCRATCH
     (jj/workspace-add ctx "dev" devwc mm)
     (swap! (:cache store) assoc :megamerge mm)
-    (spit (config/state-file state) (pr-str @(:cache store)))
+    (store/save! store)
     mm))
 
 (defn applied-parents
