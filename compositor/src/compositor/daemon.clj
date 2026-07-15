@@ -96,7 +96,11 @@
                 prev (get @fps sid)
                 now  (System/currentTimeMillis)]
             (cond
-              (nil? prev)            (swap! fps assoc sid {:fp fp :dirty-at nil})
+              ;; first sighting counts as dirty: the agent may have edited
+              ;; before we ever fingerprinted this workspace (fast agent, or
+              ;; edits made while the daemon was down) — one idempotent
+              ;; snapshot is cheap, a silently missed edit is not
+              (nil? prev)            (swap! fps assoc sid {:fp fp :dirty-at now})
               (not= fp (:fp prev))   (swap! fps assoc sid {:fp fp :dirty-at now})
               (and (:dirty-at prev)
                    (>= (- now (:dirty-at prev)) debounce))
