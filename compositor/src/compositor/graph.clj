@@ -11,7 +11,8 @@
   (:require [compositor.jj :as jj]
             [compositor.store :as store]
             [compositor.config :as config]
-            [babashka.fs :as fs]))
+            [babashka.fs :as fs]
+            [clojure.string :as str]))
 
 (defn megamerge-id
   "Stable change id of the megamerge. Stored at init; falls back to the revset
@@ -72,11 +73,40 @@
       (do (jj/update-stale ctx (config/dev-ws-dir state))
           {:materialized? true :conflicted? false}))))
 
+(declare collisions)
+
+(defn- surface-collisions!
+  "Write collision badges into the store (review F12): every session whose
+   touched files include a conflicted composite file gets :last-error
+   'collides on <files> with sN'; stale collision badges are cleared the
+   moment the composite is clean again. Returns the collisions map."
+  [{:keys [store] :as proj} conflicted?]
+  (let [colls (if conflicted? (collisions proj) {})
+        by-id (reduce (fn [m [f ids]]
+                        (reduce #(update %1 %2 (fnil conj []) f) m ids))
+                      {} colls)]
+    (doseq [s (store/sessions store)
+            :let [files (get by-id (:id s))]]
+      (cond
+        files
+        (let [others (->> files (mapcat colls) distinct (remove #{(:id s)}) sort)]
+          (store/update-session!
+           store (:id s)
+           #(assoc % :last-error
+                   (str "collides on " (str/join ", " files)
+                        (when (seq others)
+                          (str " with s" (str/join ", s" others)))))))
+        (some-> (:last-error s) (str/starts-with? "collides on"))
+        (store/update-session! store (:id s) #(assoc % :last-error nil))))
+    colls))
+
 (defn refresh-then-materialize!
-  "The daemon's composite step: rebuild the parent set, then materialize if
-   clean. Returns the merged result map."
+  "The daemon's composite step: rebuild the parent set, materialize if clean,
+   surface collisions either way. Returns the merged result map."
   [proj]
-  (merge (rebuild! proj) (materialize! proj)))
+  (let [r     (merge (rebuild! proj) (materialize! proj))
+        colls (surface-collisions! proj (:conflicted? r))]
+    (cond-> r (seq colls) (assoc :collisions colls))))
 
 (defn collisions
   "Map of conflicted file -> ids of sessions whose touched-file set includes

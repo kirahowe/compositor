@@ -55,12 +55,29 @@
 
 (defn- snapshot-and-compose!
   "Runs on the jj-consumer thread (via submit): snapshot the session workspace,
-   refresh its touched-files cache, then rebuild + materialize the composite."
-  [{:keys [ctx store] :as proj} session]
-  (jj/snapshot! ctx (:workspace session))
-  (let [files (session/files-touched ctx (:change-id session))]
-    (store/update-session! store (:id session) #(assoc % :files-touched files)))
-  (graph/refresh-then-materialize! proj))
+   refresh its derived facts (touched files, exclusivity, take-level conflict),
+   then rebuild + materialize the composite. Re-reads the record — the polled
+   copy may have been kept/dropped while this thunk waited in the queue."
+  [{:keys [ctx cfg store] :as proj} sid]
+  (when-let [s (store/session store sid)]
+    (jj/snapshot! ctx (:workspace s))
+    (let [cid    (:change-id s)
+          files  (session/files-touched ctx cid)
+          excl   (session/exclusive? cfg files)
+          conf?  (jj/conflicted? ctx cid)
+          others (some #(and (:applied %) (not= (:id %) sid)) (store/sessions store))
+          ;; a session that just *became* exclusive can't share the stage —
+          ;; step the newcomer down rather than yank the user's other takes (§9)
+          demote? (boolean (and excl (not (:exclusive s)) (:applied s) others))]
+      (store/update-session!
+       store sid
+       #(cond-> (assoc % :files-touched files :exclusive excl)
+          conf?   (assoc :state "needs-rebase")
+          (and (not conf?) (= "needs-rebase" (:state %))) (assoc :state "running")
+          demote? (assoc :applied false
+                         :last-error (str "became exclusive (migration/lockfile) — "
+                                          "apply it alone: comp toggle " sid))))
+      (graph/refresh-then-materialize! proj))))
 
 (defn- start-watch!
   "Poll running sessions; on a workspace that changed and then went quiet for
@@ -83,7 +100,7 @@
               (not= fp (:fp prev))   (swap! fps assoc sid {:fp fp :dirty-at now})
               (and (:dirty-at prev)
                    (>= (- now (:dirty-at prev)) debounce))
-              (do (try (submit #(snapshot-and-compose! proj s))
+              (do (try (submit #(snapshot-and-compose! proj sid))
                        (catch Throwable t
                          (store/update-session! store sid #(assoc % :last-error (ex-message t)))))
                   (swap! fps assoc sid {:fp fp :dirty-at nil})))))
@@ -131,6 +148,14 @@
                                  (session/keep!  proj (parse-long (str (first args))))))}
       "drop"   {:ok (submit #(do (record-op! proj cmd)
                                  (session/drop!  proj (parse-long (str (first args))))))}
+      "stack"  {:ok (submit #(do (record-op! proj cmd)
+                                 (session/stack! proj
+                                                 (parse-long (str (first args)))
+                                                 (parse-long (str (second args))))))}
+      "send"   {:ok (session/send! proj (parse-long (str (first args)))
+                                   (str/join " " (rest args)))}
+      "absorb" {:ok (submit #(do (record-op! proj cmd)
+                                 (session/absorb! proj)))}
       "undo"   {:ok (submit #(undo! proj (first args)))}
       {:error (str "unknown command: " cmd)})
     (catch Throwable t

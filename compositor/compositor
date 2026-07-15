@@ -232,9 +232,14 @@
     (get-in s [:sessions (dec (:next-id s))])))
 
 (defn update-session!
-  "Apply `f` to session `id` (f session -> session), persist, return it."
+  "Apply `f` to session `id` (f session -> session), persist, return it.
+   No-op (returns nil) if the session is gone — the watch loop can race a
+   keep/drop, and updating a removed id must not create a ghost record."
   [store id f]
-  (let [st (swap! (:cache store) update-in [:sessions id] f)]
+  (let [st (swap! (:cache store)
+                  (fn [st] (if (get-in st [:sessions id])
+                             (update-in st [:sessions id] f)
+                             st)))]
     (persist! store)
     (get-in st [:sessions id])))
 
@@ -453,7 +458,8 @@
   (:require [compositor.jj :as jj]
             [compositor.store :as store]
             [compositor.config :as config]
-            [babashka.fs :as fs]))
+            [babashka.fs :as fs]
+            [clojure.string :as str]))
 
 (defn megamerge-id
   "Stable change id of the megamerge. Stored at init; falls back to the revset
@@ -514,11 +520,40 @@
       (do (jj/update-stale ctx (config/dev-ws-dir state))
           {:materialized? true :conflicted? false}))))
 
+(declare collisions)
+
+(defn- surface-collisions!
+  "Write collision badges into the store (review F12): every session whose
+   touched files include a conflicted composite file gets :last-error
+   'collides on <files> with sN'; stale collision badges are cleared the
+   moment the composite is clean again. Returns the collisions map."
+  [{:keys [store] :as proj} conflicted?]
+  (let [colls (if conflicted? (collisions proj) {})
+        by-id (reduce (fn [m [f ids]]
+                        (reduce #(update %1 %2 (fnil conj []) f) m ids))
+                      {} colls)]
+    (doseq [s (store/sessions store)
+            :let [files (get by-id (:id s))]]
+      (cond
+        files
+        (let [others (->> files (mapcat colls) distinct (remove #{(:id s)}) sort)]
+          (store/update-session!
+           store (:id s)
+           #(assoc % :last-error
+                   (str "collides on " (str/join ", " files)
+                        (when (seq others)
+                          (str " with s" (str/join ", s" others)))))))
+        (some-> (:last-error s) (str/starts-with? "collides on"))
+        (store/update-session! store (:id s) #(assoc % :last-error nil))))
+    colls))
+
 (defn refresh-then-materialize!
-  "The daemon's composite step: rebuild the parent set, then materialize if
-   clean. Returns the merged result map."
+  "The daemon's composite step: rebuild the parent set, materialize if clean,
+   surface collisions either way. Returns the merged result map."
   [proj]
-  (merge (rebuild! proj) (materialize! proj)))
+  (let [r     (merge (rebuild! proj) (materialize! proj))
+        colls (surface-collisions! proj (:conflicted? r))]
+    (cond-> r (seq colls) (assoc :collisions colls))))
 
 (defn collisions
   "Map of conflicted file -> ids of sessions whose touched-file set includes
@@ -574,6 +609,22 @@
 (defn- matches-any-glob? [globs path]
   (boolean (some #(re-matches (glob->regex %) path) globs)))
 
+(defn exclusive?
+  "Does this file set make a session exclusive (spec §9, F13)? Re-derived on
+   every snapshot — a session usually *becomes* exclusive mid-flight, the
+   moment its agent touches a migration or lockfile."
+  [cfg files]
+  (boolean (some (partial matches-any-glob? (:exclusive-globs cfg)) files)))
+
+(defn- run-db-hook!
+  "Run the §9 DB snapshot/restore hook (if configured) in the dev workspace.
+   Best-effort: the hook is the user's program; we report, not enforce."
+  [{:keys [cfg state]} k]
+  (when-let [cmd (get cfg k)]
+    (p/shell {:dir (config/dev-ws-dir state) :out :string :err :string :continue true}
+             "bash" "-c" cmd)
+    k))
+
 (defn files-touched
   "Paths a session's change touches (cached on every snapshot for collision
    attribution, review F12)."
@@ -611,7 +662,7 @@
     (tmux/new-window cfg {:wname sn :dir wsp                 ; real agent, prompt as argv (F9)
                           :cmd (render-agent-cmd cfg intent)})
     (let [files (files-touched ctx cid)
-          excl  (boolean (some (partial matches-any-glob? (:exclusive-globs cfg)) files))
+          excl  (exclusive? cfg files)
           s     (store/update-session!
                  store sid
                  #(assoc % :change-id cid :state "running" :applied true
@@ -625,18 +676,87 @@
 (defn toggle!
   "Apply/unapply a session, then rebuild+materialize. Exclusive sessions can
    only be applied alone (spec §9): applying an exclusive one unapplies the
-   rest; applying a normal one unapplies any exclusive one."
+   rest; applying a normal one unapplies any exclusive one. The configured DB
+   hooks bracket an exclusive take's time on stage — snapshot before it
+   arrives, restore after it leaves (F13)."
   [{:keys [store] :as proj} id]
   (let [s (store/session store id)]
     (when-not s (throw (ex-info (str "No session " id) {:id id})))
-    (let [now-applied (not (:applied s))]
+    (let [now-applied (not (:applied s))
+          db-hook     (cond
+                        (and (:exclusive s) now-applied)       :db-snapshot-cmd
+                        (and (:exclusive s) (not now-applied)) :db-restore-cmd)]
       (when now-applied
         (doseq [o (store/applied-sessions store)
                 :when (or (:exclusive s) (:exclusive o))
                 :when (not= (:id o) id)]
           (store/update-session! store (:id o) #(assoc % :applied false))))
+      (when (= db-hook :db-snapshot-cmd) (run-db-hook! proj db-hook))
       (store/update-session! store id #(assoc % :applied now-applied))
-      (assoc (graph/refresh-then-materialize! proj) :applied now-applied))))
+      (let [r (graph/refresh-then-materialize! proj)]
+        (when (= db-hook :db-restore-cmd) (run-db-hook! proj db-hook))
+        (cond-> (assoc r :applied now-applied)
+          (and db-hook (get (:cfg proj) db-hook)) (assoc :db-hook db-hook))))))
+
+;; ── stack / send-back ────────────────────────────────────────────────────────
+
+(defn stack!
+  "Re-parent session `id` onto session `onto`'s take (spec §8: 'stack'), so it
+   builds on those changes instead of colliding with them. Its workspace is
+   refreshed immediately — if the stack conflicts, the markers are already in
+   the files, ready to be the agent's next prompt (review F7)."
+  [{:keys [ctx store] :as proj} id onto]
+  (let [a (store/session store id)
+        b (store/session store onto)]
+    (when-not (and a b)
+      (throw (ex-info (str "No such session(s): " id ", " onto) {:id id :onto onto})))
+    (jj/rebase ctx (:change-id a) [(:change-id b)])
+    (let [conf? (jj/conflicted? ctx (:change-id a))]
+      (jj/update-stale ctx (:workspace a))            ; agent sees the markers (F7)
+      (store/update-session! store id
+                             #(assoc % :stacked-on onto
+                                       :state (if conf? "needs-rebase" (:state %))))
+      (assoc (graph/refresh-then-materialize! proj)
+             :stacked id :onto onto :take-conflicted? conf?))))
+
+(defn send!
+  "Type text into a session's agent window (send-back — a human is watching;
+   this is never the opening prompt, review F9)."
+  [{:keys [cfg store]} id text]
+  (let [s (store/session store id)]
+    (when-not s (throw (ex-info (str "No session " id) {:id id})))
+    (when-not (contains? (set (tmux/list-windows cfg)) (:tmux-window s))
+      (throw (ex-info (str "Session " id "'s agent window is gone — start a new take instead.")
+                      {:id id})))
+    (tmux/send-text cfg (:tmux-window s) text)
+    {:sent id}))
+
+;; ── absorb ───────────────────────────────────────────────────────────────────
+
+(defn absorb!
+  "Fold hand-tweaks made in the dev workspace (scratch) back into the session
+   commits that own those lines (spec §10). Gated (F6): a conflicted composite
+   is never snapshotted — its markers would become literal source. Trunk is
+   immutable to every jj call (F3), so absorb physically cannot rewrite landed
+   history; whatever it can't place stays in scratch and is reported."
+  [{:keys [ctx store state] :as proj}]
+  (let [dev (config/dev-ws-dir state)]
+    (when (jj/conflicted? ctx (graph/megamerge-id proj))
+      (throw (ex-info "Composite is conflicted — resolve the collision first, then absorb."
+                      {:gated :f6})))
+    (jj/snapshot! ctx dev)                            ; scratch = the tweaks
+    (jj/absorb ctx :dir dev)
+    (let [leftover (->> (jj/run ctx ["diff" "-r" "dev@" "--name-only"] :dir dev :check? false)
+                        :out str/split-lines (remove str/blank?) vec)]
+      (doseq [s (store/sessions store)]               ; absorb amended session commits
+        (store/update-session! store (:id s)
+                               #(assoc % :files-touched (files-touched ctx (:change-id s))))
+        (jj/update-stale ctx (:workspace s)))         ; agents see their amended takes (F7)
+      (let [r (graph/refresh-then-materialize! proj)]
+        (cond-> (assoc r :leftover leftover)
+          (seq leftover)
+          (assoc :hint (str "these tweaks belong to what's live — make them a new take: "
+                            "comp new \"...\" and re-apply them there")))))))
 
 ;; ── drop ─────────────────────────────────────────────────────────────────────
 
@@ -884,12 +1004,29 @@
 
 (defn- snapshot-and-compose!
   "Runs on the jj-consumer thread (via submit): snapshot the session workspace,
-   refresh its touched-files cache, then rebuild + materialize the composite."
-  [{:keys [ctx store] :as proj} session]
-  (jj/snapshot! ctx (:workspace session))
-  (let [files (session/files-touched ctx (:change-id session))]
-    (store/update-session! store (:id session) #(assoc % :files-touched files)))
-  (graph/refresh-then-materialize! proj))
+   refresh its derived facts (touched files, exclusivity, take-level conflict),
+   then rebuild + materialize the composite. Re-reads the record — the polled
+   copy may have been kept/dropped while this thunk waited in the queue."
+  [{:keys [ctx cfg store] :as proj} sid]
+  (when-let [s (store/session store sid)]
+    (jj/snapshot! ctx (:workspace s))
+    (let [cid    (:change-id s)
+          files  (session/files-touched ctx cid)
+          excl   (session/exclusive? cfg files)
+          conf?  (jj/conflicted? ctx cid)
+          others (some #(and (:applied %) (not= (:id %) sid)) (store/sessions store))
+          ;; a session that just *became* exclusive can't share the stage —
+          ;; step the newcomer down rather than yank the user's other takes (§9)
+          demote? (boolean (and excl (not (:exclusive s)) (:applied s) others))]
+      (store/update-session!
+       store sid
+       #(cond-> (assoc % :files-touched files :exclusive excl)
+          conf?   (assoc :state "needs-rebase")
+          (and (not conf?) (= "needs-rebase" (:state %))) (assoc :state "running")
+          demote? (assoc :applied false
+                         :last-error (str "became exclusive (migration/lockfile) — "
+                                          "apply it alone: comp toggle " sid))))
+      (graph/refresh-then-materialize! proj))))
 
 (defn- start-watch!
   "Poll running sessions; on a workspace that changed and then went quiet for
@@ -912,7 +1049,7 @@
               (not= fp (:fp prev))   (swap! fps assoc sid {:fp fp :dirty-at now})
               (and (:dirty-at prev)
                    (>= (- now (:dirty-at prev)) debounce))
-              (do (try (submit #(snapshot-and-compose! proj s))
+              (do (try (submit #(snapshot-and-compose! proj sid))
                        (catch Throwable t
                          (store/update-session! store sid #(assoc % :last-error (ex-message t)))))
                   (swap! fps assoc sid {:fp fp :dirty-at nil})))))
@@ -960,6 +1097,14 @@
                                  (session/keep!  proj (parse-long (str (first args))))))}
       "drop"   {:ok (submit #(do (record-op! proj cmd)
                                  (session/drop!  proj (parse-long (str (first args))))))}
+      "stack"  {:ok (submit #(do (record-op! proj cmd)
+                                 (session/stack! proj
+                                                 (parse-long (str (first args)))
+                                                 (parse-long (str (second args))))))}
+      "send"   {:ok (session/send! proj (parse-long (str (first args)))
+                                   (str/join " " (rest args)))}
+      "absorb" {:ok (submit #(do (record-op! proj cmd)
+                                 (session/absorb! proj)))}
       "undo"   {:ok (submit #(undo! proj (first args)))}
       {:error (str "unknown command: " cmd)})
     (catch Throwable t
@@ -1020,6 +1165,9 @@
      toggle <id>              apply/unapply — the app changes under your cursor
      keep <id>                land it on trunk
      drop <id>                abandon it
+     stack <id> <onto>        re-parent a take onto another (conflict flow, §8)
+     send <id> <text...>      type into a session's agent window (send-back)
+     absorb                   fold dev-workspace hand-tweaks into their takes
      undo [opId]              restore the pre-command state, then reconcile
      app                      open the stage in the browser
      _daemon                  (internal) run the daemon loop
@@ -1159,13 +1307,14 @@
   (if (empty? sessions)
     (println "(no sessions — `comp new \"...\"` to start one)")
     (do
-      (printf "%-3s %-9s %-4s %-13s %s%n" "id" "state" "on?" "change" "intent")
+      (printf "%-3s %-12s %-4s %-13s %s%n" "id" "state" "on?" "change" "intent")
       (doseq [s sessions]
         (let [c (:change-id s)]
-          (printf "%-3s %-9s %-4s %-13s %s%n"
+          (printf "%-3s %-12s %-4s %-13s %s%s%n"
                   (:id s) (:state s) (if (:applied s) "▣" "☐")
                   (if c (subs c 0 (min 12 (count c))) "-")
-                  (:intent s)))))))
+                  (:intent s)
+                  (if-let [e (:last-error s)] (str "   ⚠ " e) "")))))))
 
 ;; ── dispatch ─────────────────────────────────────────────────────────────────
 
@@ -1183,10 +1332,13 @@
       "toggle"  (reply! (send-daemon (load-proj) {:cmd "toggle" :args (vec more)}))
       "keep"    (reply! (send-daemon (load-proj) {:cmd "keep"   :args (vec more)}))
       "drop"    (reply! (send-daemon (load-proj) {:cmd "drop"   :args (vec more)}))
+      "stack"   (reply! (send-daemon (load-proj) {:cmd "stack"  :args (vec more)}))
+      "send"    (reply! (send-daemon (load-proj) {:cmd "send"   :args (vec more)}))
+      "absorb"  (reply! (send-daemon (load-proj) {:cmd "absorb" :args []}))
       "undo"    (reply! (send-daemon (load-proj) {:cmd "undo"   :args (vec more)}))
       "app"     (let [{:keys [cfg]} (load-proj)]
                   (p/shell {:continue true} "bash" "-c" (:open-app-cmd cfg)))
       (do (binding [*out* *err*]
-            (println "usage: comp <init|new|ls|status|toggle|keep|drop|undo|app>"))
+            (println "usage: comp <init|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
           (System/exit 2)))))
 (ns user (:require [compositor.main])) (apply compositor.main/-main *command-line-args*)

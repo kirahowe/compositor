@@ -36,6 +36,9 @@
   recovery    {:doc  "M2 crash-recovery test: kill -9 + sabotage, reconcile repairs (same deps as e2e)"
                :task (shell "bash" "test/recovery.sh")}
 
+  conflict    {:doc  "M3 conflict-flow test: collide/stack/resolve, absorb, exclusive+DB hooks (same deps as e2e)"
+               :task (shell "bash" "test/conflict.sh")}
+
   lint        {:doc  "clj-kondo static analysis"
                :task (shell "clj-kondo" "--lint" "src" "test")}
 

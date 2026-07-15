@@ -60,9 +60,14 @@
     (get-in s [:sessions (dec (:next-id s))])))
 
 (defn update-session!
-  "Apply `f` to session `id` (f session -> session), persist, return it."
+  "Apply `f` to session `id` (f session -> session), persist, return it.
+   No-op (returns nil) if the session is gone — the watch loop can race a
+   keep/drop, and updating a removed id must not create a ghost record."
   [store id f]
-  (let [st (swap! (:cache store) update-in [:sessions id] f)]
+  (let [st (swap! (:cache store)
+                  (fn [st] (if (get-in st [:sessions id])
+                             (update-in st [:sessions id] f)
+                             st)))]
     (persist! store)
     (get-in st [:sessions id])))
 

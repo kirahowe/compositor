@@ -7,6 +7,9 @@
      toggle <id>              apply/unapply — the app changes under your cursor
      keep <id>                land it on trunk
      drop <id>                abandon it
+     stack <id> <onto>        re-parent a take onto another (conflict flow, §8)
+     send <id> <text...>      type into a session's agent window (send-back)
+     absorb                   fold dev-workspace hand-tweaks into their takes
      undo [opId]              restore the pre-command state, then reconcile
      app                      open the stage in the browser
      _daemon                  (internal) run the daemon loop
@@ -146,13 +149,14 @@
   (if (empty? sessions)
     (println "(no sessions — `comp new \"...\"` to start one)")
     (do
-      (printf "%-3s %-9s %-4s %-13s %s%n" "id" "state" "on?" "change" "intent")
+      (printf "%-3s %-12s %-4s %-13s %s%n" "id" "state" "on?" "change" "intent")
       (doseq [s sessions]
         (let [c (:change-id s)]
-          (printf "%-3s %-9s %-4s %-13s %s%n"
+          (printf "%-3s %-12s %-4s %-13s %s%s%n"
                   (:id s) (:state s) (if (:applied s) "▣" "☐")
                   (if c (subs c 0 (min 12 (count c))) "-")
-                  (:intent s)))))))
+                  (:intent s)
+                  (if-let [e (:last-error s)] (str "   ⚠ " e) "")))))))
 
 ;; ── dispatch ─────────────────────────────────────────────────────────────────
 
@@ -170,9 +174,12 @@
       "toggle"  (reply! (send-daemon (load-proj) {:cmd "toggle" :args (vec more)}))
       "keep"    (reply! (send-daemon (load-proj) {:cmd "keep"   :args (vec more)}))
       "drop"    (reply! (send-daemon (load-proj) {:cmd "drop"   :args (vec more)}))
+      "stack"   (reply! (send-daemon (load-proj) {:cmd "stack"  :args (vec more)}))
+      "send"    (reply! (send-daemon (load-proj) {:cmd "send"   :args (vec more)}))
+      "absorb"  (reply! (send-daemon (load-proj) {:cmd "absorb" :args []}))
       "undo"    (reply! (send-daemon (load-proj) {:cmd "undo"   :args (vec more)}))
       "app"     (let [{:keys [cfg]} (load-proj)]
                   (p/shell {:continue true} "bash" "-c" (:open-app-cmd cfg)))
       (do (binding [*out* *err*]
-            (println "usage: comp <init|new|ls|status|toggle|keep|drop|undo|app>"))
+            (println "usage: comp <init|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
           (System/exit 2)))))
