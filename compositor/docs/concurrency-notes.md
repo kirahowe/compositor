@@ -227,6 +227,10 @@ The one discipline: a thunk (running on the consumer thread) must never call
 threads submit; the submitted thunk does the whole operation directly. That's the
 bb analogue of "don't call `Lock()` while you already hold it."
 
+Boot follows the same rule: `reconcile!` runs as the *first* submitted thunk,
+before the socket exists or the port file is written — so by the time any
+client can reach the daemon, the store already tells the truth (review F10).
+
 ### Mapping the whole daemon
 
 | Concern | Go | Compositor (bb/core.async) |

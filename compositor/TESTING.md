@@ -1,50 +1,56 @@
-# Testing status — read this before trusting the code
+# Testing status
 
-Compositor is being built in an environment where **babashka cannot be
-installed** (its only binary distribution is GitHub Releases, which the egress
-policy here blocks; `jj` came from crates.io and `tmux` from apt, so those are
-present). That shapes what has and hasn't been executed. Being explicit:
+Everything below has been **executed and is green** locally: macOS (Darwin 25),
+bb 1.12.218, jj 0.43.0, tmux 3.6a, python 3.14. Run the whole ladder with:
 
-## What IS verified (executed, green)
+```
+cd compositor
+bb lint && bb test && bb integration && bb e2e && bb recovery && bb conflict
+```
 
-| Layer | How | Where |
+## The test layers (all green)
+
+| Layer | What it proves | How |
 |---|---|---|
-| The jj data-model claims the whole design rests on | `jj 0.43.0`, 16 assertions | `docs/experiments/verify-jj-claims.sh` |
-| The exact jj/tmux **command sequences** the bb code issues (init → new×2 → snapshot → rebuild → materialize → toggle → keep → conflict) | `jj 0.43.0` + `tmux 3.4` | `compositor/test/integration.sh` |
-| **M1 success criterion** — two sessions edit different files, both appear in the composite, toggling one off removes it | part of `integration.sh` | ✅ passes |
-| keep is a **byte-identical** visual no-op | sha256 compare in `integration.sh` | ✅ passes |
-| Every `.clj` namespace has balanced delimiters | Clojure-aware balance checker | ✅ all ok |
+| `bb lint` | clj-kondo, zero warnings | static |
+| `bb test` | the jj serialization queue (the daemon's whole concurrency story), config validation, megamerge parent-set | pure bb, no jj/tmux needed |
+| `bb integration` | the exact jj/tmux **command sequences** the bb code issues (init → new×2 → snapshot → rebuild → materialize → toggle → keep → conflict) | raw CLI mirror of `session.clj`/`graph.clj`, `test/integration.sh` |
+| `bb e2e` — **M1 exit criterion** | the real daemon, real tmux, a real dev server; two agents edit different files and both edits reach the *running app*; toggling one off removes it live; keep is a byte-identical visual no-op; drop snaps back | fake agents (a script in a real tmux window, cwd = its session workspace), `test/e2e.sh` |
+| `bb recovery` — **M2 exit criterion** | kill -9 the daemon, sabotage the repo behind the store's back (abandon a change = a drop that died halfway; move trunk onto a take = a keep that died halfway; rm -rf a workspace); any `comp` command auto-restarts the daemon, and boot `reconcile()` makes `comp ls` tell the truth; `comp undo` restores a toggle through op restore | `test/recovery.sh` |
+| `bb conflict` — **M3 exit criterion** | the spec §8 scenario: two takes collide on one line → the app keeps the last good composite and both takes get ⚠ badges → absorb is gated (F6) → stack the newcomer, markers land in its workspace (F7) → the "agent" resolves → composite goes clean, badges clear. Then §10 absorb (hand-tweak lands in the owning take; leftovers reported) and §9 exclusivity (a take touching migrations demotes itself; DB snapshot/restore hooks bracket its solo stage time) | `test/conflict.sh` |
+| jj data-model claims | the 16 assertions the whole design rests on | `docs/experiments/verify-jj-claims.sh`, jj 0.43.0 |
 
-The riskiest part of this tool is the VCS orchestration — getting the jj
-command sequences exactly right. That part is executed and green. `integration.sh`
-mirrors `session.clj`/`graph.clj` op-for-op, so a passing run means the
-substrate usage is correct even though the Clojure wrapper around it was not run
-here.
+The e2e-style suites are hermetic: each run gets its own tmux socket, its own
+`XDG_STATE_HOME`, `JJ_CONFIG=/dev/null`, a random port, and cleans up after
+itself. They need `bb`, `jj`, `tmux`, `python3`, `curl` on PATH.
 
-## What is NOT yet executed (you must run locally)
+*(History: the original M0–M1 skeleton was written in a build environment where
+babashka couldn't be installed, so only the shell layers had run. That
+constraint is gone — the bb code itself is now what the e2e/recovery/conflict
+suites drive.)*
 
-- **The babashka code itself.** No `bb` in this environment ⇒ `bb test` and any
-  live `comp` command are unrun. The code is written to be idiomatic and was
-  read carefully, but it has not been compiled. Treat M0/M1 as "reviewed, not
-  run" until you do:
+## What is still NOT verified
 
-  ```
-  cd compositor
-  bb test            # unit tests: queue serialization, config validation, graph parent-set
-  bb integration     # the shell test above (needs jj + tmux)
-  ```
+- **A real agent.** The suites use scripted fake agents — same tmux window,
+  same cwd, same prompt-as-argv plumbing (F9), but nobody has run a live
+  `claude`/`codex` session through this yet. `comp init` in a real Vite app
+  followed by `comp new "..."` is the next manual step.
+- **Agent-done hooks (F8)** are not implemented (deliberately deferred from
+  M3): they're per-agent and version-sensitive, and shipping them unverified
+  would be worse than the fallback — reconcile marks a session `idle` when its
+  window is gone. No `readyAt` yet.
+- **M4** (the charm.clj status pane) is not started.
 
-- **The full M1 loop with a real agent + dev server.** Needs `claude`/`codex`
-  and a dev server present; inherently interactive. `bb comp init` in a sample
-  Vite app is the first thing to try.
+## Known gaps / notes
 
-## Known gaps / TODO before this is real
-
-- `comp init` sets tmux window 0 to run `comp _daemon`, which assumes `comp` is
-  on PATH (the bbin/Homebrew install). From a source checkout, that command
-  should be `bb comp _daemon` in the `compositor/` dir — wire this to the actual
-  install path.
-- Runtime pods (`fswatcher`, sqlite) fetch from GitHub at first use; the M1
-  watcher deliberately uses a polling `fingerprint` so it needs no pod.
-- `reconcile()` (review F10) is stubbed as a comment in `daemon/start` — it is
-  M2 work and daemon-boot crash-recovery depends on it.
+- `comp undo` of a `keep`/`drop` restores the repo graph but not the pruned
+  session record — the intent text lives only in the store. The change
+  survives as a visible jj head; start a new take from it if wanted.
+- Runtime pods are still unused by design: the M1+ watcher is a polling
+  fingerprint (no `fswatcher` pod), the store is an EDN file (no sqlite pod
+  until the schema stabilizes — PLAN §6). Both swap points are seams:
+  `daemon.clj/start-watch!` and `store.clj`'s read/write boundary. Pods fetch
+  from GitHub at first use — irrelevant until we adopt them.
+- A wedged daemon (window alive, socket dead) isn't auto-healed — kill the
+  window or `tmux -L compositor kill-server`; the next `comp` command
+  respawns everything and reconciles.

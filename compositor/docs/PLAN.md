@@ -11,7 +11,7 @@ milestone order are unchanged.
 |---|---|---|
 | Language | **Babashka (decided)** | Bun ruled out (vendor independence — see §1a). bb chosen: first-class concurrency (core.async, built in), an objectively superior data-wrangling language for parsing jj's JSON templates, ecosystem match with `clef`, and an already-owned `gen-script`→homebrew release pipeline. §1a records the full reasoning and the Go comparison. |
 | TUI (M4) | **charm.clj** (Bubble Tea for Clojure) | The status pane is a *live, self-refreshing* dashboard, not one-shot prompts — Elm-style model/update/view is the right shape, and charm.clj ships a scrollable list. It's in-process and reacts to the same core.async messages the daemon emits, needs no extra binary (bb ≥ 1.12.215 bundles JLine3; borkdude made bb charm.clj-compatible on purpose), and already depends on core.async like us. Beta API — acceptable at M4. (gum was the earlier pick; it's for prompts, not live views — see §6.) |
-| Concurrency | **core.async** — channels + real threads | Built into bb (no pod). The daemon's serialized jj access is a single-consumer channel (no explicit lock); per-session watch events and the socket loop are their own threads. See §1a and `docs/concurrency-notes.md`. |
+| Concurrency | **core.async** — channels + real threads | Built into bb (no pod). The daemon's serialized jj access is a single-consumer channel (no explicit lock); per-session watch events and the socket loop are their own threads. See §1a and `concurrency-notes.md`. |
 | jj version | **pin minimum 0.43** | Everything was verified against 0.43.0. `comp init` hard-fails on older with an install hint. |
 | Name | **compositor / `comp`** for now | Spec says rename; naming is not on M1's critical path. Candidates parked: `greenroom` (where acts wait before going live), `soundstage`, `mixer`. Decide before anything is published. |
 | Repo layout | **`compositor/` subdirectory** | The repo is named `tools` and plausibly a monorepo; the tool gets its own directory with its `bb.edn` at the root. Docs live with it at `compositor/docs/`. |
@@ -77,7 +77,7 @@ they differ on distribution and on how much of the runtime you inherit.
   daemon runs a bounded handful of threads (one jj consumer, one watcher feed
   per session, one socket loop), nowhere near the thousands-of-go-blocks
   regime where the lack of parking bites. And it maps our design *better*
-  than a mutex would (see below and `docs/concurrency-notes.md`).
+  than a mutex would (see below and `concurrency-notes.md`).
 
 - **Go — considered and set aside.** Its real edges: a true single static
   binary (no runtime, no pod), trivial cross-compile, and goroutines. None is
@@ -334,6 +334,13 @@ the intelligence lives in them, not in us.
 > available. Noted so it isn't a surprise in a restricted environment.
 
 ## 7. Milestones
+
+> **Status (2026-07-14).** M0–M2: done, each exit criterion a scripted green
+> test (see `../TESTING.md`). M3: core done — absorb, collision badges,
+> stack/send-back, exclusive + DB hooks (`bb conflict`) — with agent-done
+> hooks (F8) deliberately deferred: per-agent and version-sensitive, they
+> need a live `claude`/`codex` to verify honestly; reconcile's window check
+> provides the idle fallback meanwhile. M4: not started.
 
 **M0 — skeleton (half a day).** `jj.clj` wrapper + `tmux.clj` driver +
 `store.clj` + `comp init` (including F3 config write and the F11 gitignore
