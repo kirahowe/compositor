@@ -1,4 +1,3615 @@
 #!/usr/bin/env bb
+(ns ^:no-doc charm.ansi.width
+  "Text width calculation for terminal display.
+
+   Handles:
+   - ANSI escape sequences (zero width)
+   - Wide characters (CJK, emojis = 2 cells)
+   - Combining characters (zero width)
+   - Grapheme clusters (emoji sequences)"
+  (:import
+   [org.jline.utils AttributedString]))
+
+(defn strip-ansi
+  "Remove ANSI escape sequences from a string."
+  [s]
+  (if (nil? s)
+    ""
+    (.toString (AttributedString/fromAnsi s))))
+
+(defn column-length
+  "Get the display width of an AttributedString."
+  [^AttributedString attr-s]
+  (.columnLength attr-s))
+
+(defn column-sub-sequence
+  "Get a column-based subsequence of an AttributedString."
+  [^AttributedString attr-s start end]
+  (.columnSubSequence attr-s (int start) (int end)))
+
+(defn string-width
+  "Measure the display width of a string in terminal cells.
+
+   - ANSI escape sequences have zero width
+   - Wide characters (CJK, emojis) count as 2 cells
+   - Combining characters count as 0 cells
+   - Grapheme clusters (ZWJ emoji) count as 2 cells
+
+   Example:
+     (string-width \"hello\")     ; => 5
+     (string-width \"你好\")       ; => 4 (2 wide chars)
+     (string-width \"\\033[31mhi\") ; => 2 (ANSI ignored)"
+  [s]
+  (if (or (nil? s) (empty? s))
+    0
+    (column-length (AttributedString/fromAnsi s))))
+
+(defn truncate
+  "Truncate a string to fit within a given display width.
+
+   Options:
+     :tail - String to append when truncated (default \"...\")
+
+   The tail is included in the width calculation.
+
+   Example:
+     (truncate \"hello world\" 8)           ; => \"hello...\"
+     (truncate \"hello world\" 8 :tail \"…\") ; => \"hello w…\""
+  [s width & {:keys [tail] :or {tail "..."}}]
+  (if (nil? s)
+    s
+    (let [attr-s (AttributedString/fromAnsi s)]
+      (if (<= (column-length attr-s) width)
+        s
+        (let [tail-width (string-width tail)
+              target-width (- width tail-width)]
+          (if (neg? target-width)
+            ""
+            (str (column-sub-sequence attr-s 0 target-width) tail)))))))
+
+(defn pad-right
+  "Pad a string on the right to reach a target display width."
+  [s width & {:keys [char] :or {char \space}}]
+  (let [current (string-width s)
+        needed (- width current)]
+    (if (pos? needed)
+      (str s (apply str (repeat needed char)))
+      s)))
+
+(defn pad-left
+  "Pad a string on the left to reach a target display width."
+  [s width & {:keys [char] :or {char \space}}]
+  (let [current (string-width s)
+        needed (- width current)]
+    (if (pos? needed)
+      (str (apply str (repeat needed char)) s)
+      s)))
+(ns ^:no-doc charm.style.color
+  "Terminal color handling.
+
+   Supports:
+   - ANSI 16 basic colors (0-15)
+   - ANSI 256 extended palette (0-255)
+   - True color RGB (24-bit)"
+  (:require
+   [clojure.string :as str])
+  (:import
+   [org.jline.utils AttributedString AttributedStyle]))
+
+;; ---------------------------------------------------------------------------
+;; Color Profile Detection
+;; ---------------------------------------------------------------------------
+
+(def color-profiles
+  "Available color profiles."
+  #{:ascii :ansi :ansi256 :true-color})
+
+(def ^:dynamic *color-profile*
+  "Current color profile. Default is true-color."
+  :true-color)
+
+(defn detect-color-profile
+  "Detect terminal color profile from environment.
+   Returns :ascii, :ansi, :ansi256, or :true-color."
+  []
+  (let [term (System/getenv "TERM")
+        colorterm (System/getenv "COLORTERM")]
+    (cond
+      (or (= colorterm "truecolor")
+          (= colorterm "24bit"))
+      :true-color
+
+      (and term (re-find #"256color" term))
+      :ansi256
+
+      (or (nil? term)
+          (= term "dumb"))
+      :ascii
+
+      :else
+      :ansi)))
+
+;; ---------------------------------------------------------------------------
+;; ANSI Basic Colors (0-15)
+;; ---------------------------------------------------------------------------
+
+(def ansi-colors
+  "ANSI 16 basic color names to codes."
+  {:black 0
+   :red 1
+   :green 2
+   :yellow 3
+   :blue 4
+   :magenta 5
+   :cyan 6
+   :white 7
+   :bright-black 8
+   :bright-red 9
+   :bright-green 10
+   :bright-yellow 11
+   :bright-blue 12
+   :bright-magenta 13
+   :bright-cyan 14
+   :bright-white 15})
+
+(def ansi-hex
+  "ANSI 16 colors as hex values for conversion."
+  ["#000000" "#800000" "#008000" "#808000" "#000080" "#800080" "#008080" "#c0c0c0"
+   "#808080" "#ff0000" "#00ff00" "#ffff00" "#0000ff" "#ff00ff" "#00ffff" "#ffffff"])
+
+;; ---------------------------------------------------------------------------
+;; Color Construction
+;; ---------------------------------------------------------------------------
+
+(defn ansi
+  "Create an ANSI 16 color (0-15).
+   Accepts a number or keyword like :red, :bright-blue."
+  [color]
+  (let [code (if (keyword? color)
+               (get ansi-colors color color)
+               color)]
+    {:type :ansi :code code}))
+
+(defn ansi256
+  "Create an ANSI 256 color (0-255)."
+  [code]
+  {:type :ansi256 :code code})
+
+(defn rgb
+  "Create a true color from RGB values (0-255 each)."
+  [r g b]
+  {:type :rgb :r r :g g :b b})
+
+(defn hex
+  "Create a true color from a hex string like \"#ff0000\" or \"ff0000\"."
+  [hex-str]
+  (let [s (if (str/starts-with? hex-str "#")
+            (subs hex-str 1)
+            hex-str)
+        r (Integer/parseInt (subs s 0 2) 16)
+        g (Integer/parseInt (subs s 2 4) 16)
+        b (Integer/parseInt (subs s 4 6) 16)]
+    (rgb r g b)))
+
+(defn no-color
+  "Create a no-color (transparent) value."
+  []
+  {:type :none})
+
+;; ---------------------------------------------------------------------------
+;; Color Application (via JLine AttributedStyle)
+;; ---------------------------------------------------------------------------
+
+(defn apply-color-fg
+  "Apply foreground color to an AttributedStyle."
+  ^AttributedStyle [^AttributedStyle style color]
+  (if (or (nil? color) (= :none (:type color)))
+    style
+    (case (:type color)
+      :ansi    (.foreground style (int (:code color)))
+      :ansi256 (.foreground style (int (:code color)))
+      :rgb     (.foreground style (int (:r color)) (int (:g color)) (int (:b color)))
+      style)))
+
+(defn apply-color-bg
+  "Apply background color to an AttributedStyle."
+  ^AttributedStyle [^AttributedStyle style color]
+  (if (or (nil? color) (= :none (:type color)))
+    style
+    (case (:type color)
+      :ansi    (.background style (int (:code color)))
+      :ansi256 (.background style (int (:code color)))
+      :rgb     (.background style (int (:r color)) (int (:g color)) (int (:b color)))
+      style)))
+
+(defn styled-str
+  "Create a styled string with foreground and/or background color.
+   Returns the string with ANSI escape sequences applied."
+  [text & {:keys [fg bg]}]
+  (if (and (nil? fg) (nil? bg))
+    text
+    (let [style (-> AttributedStyle/DEFAULT
+                    (apply-color-fg fg)
+                    (apply-color-bg bg))]
+      (.toAnsi (AttributedString. ^String text style)))))
+
+;; ---------------------------------------------------------------------------
+;; Color Conversion
+;; ---------------------------------------------------------------------------
+
+(defn rgb->ansi256
+  "Convert RGB to closest ANSI 256 color."
+  [{:keys [r g b]}]
+  (let [;; Check grayscale first (232-255)
+        gray-start 232
+        gray-levels 24
+        gray? (and (< (Math/abs (long (- r g))) 10)
+                   (< (Math/abs (long (- g b))) 10)
+                   (< (Math/abs (long (- r b))) 10))
+
+        ;; Convert to 6x6x6 color cube (16-231)
+        cube-value (fn [v] (int (Math/round (/ (* v 5.0) 255.0))))
+        cube-r (cube-value r)
+        cube-g (cube-value g)
+        cube-b (cube-value b)]
+    (if gray?
+      ;; Map to grayscale ramp
+      (let [gray-idx (int (Math/round (* (/ (+ r g b) 3.0 255.0) (dec gray-levels))))]
+        (ansi256 (+ gray-start gray-idx)))
+      ;; Map to 6x6x6 color cube
+      (ansi256 (+ 16 (* 36 cube-r) (* 6 cube-g) cube-b)))))
+
+(defn downgrade-color
+  "Downgrade a color to fit a color profile."
+  [color profile]
+  (case profile
+    :ascii (no-color)
+    :ansi (case (:type color)
+            :ansi color
+            :ansi256 (ansi (mod (:code color) 16))
+            :rgb (ansi (mod (:code (rgb->ansi256 color)) 16))
+            color)
+    :ansi256 (case (:type color)
+               (:ansi :ansi256) color
+               :rgb (rgb->ansi256 color)
+               color)
+    :true-color color
+    color))
+
+;; ---------------------------------------------------------------------------
+;; Convenience Colors
+;; ---------------------------------------------------------------------------
+
+(def black (ansi :black))
+(def red (ansi :red))
+(def green (ansi :green))
+(def yellow (ansi :yellow))
+(def blue (ansi :blue))
+(def magenta (ansi :magenta))
+(def cyan (ansi :cyan))
+(def white (ansi :white))
+
+(def bright-black (ansi :bright-black))
+(def bright-red (ansi :bright-red))
+(def bright-green (ansi :bright-green))
+(def bright-yellow (ansi :bright-yellow))
+(def bright-blue (ansi :bright-blue))
+(def bright-magenta (ansi :bright-magenta))
+(def bright-cyan (ansi :bright-cyan))
+(def bright-white (ansi :bright-white))
+(ns ^:no-doc charm.style.layout
+  "Layout utilities: padding, margin, alignment, and joining."
+  (:require [charm.ansi.width :as w]
+            [charm.style.color :as c]
+            [clojure.string :as str]))
+
+;; ---------------------------------------------------------------------------
+;; Position Constants
+;; ---------------------------------------------------------------------------
+
+(def left :left)
+(def center :center)
+(def right :right)
+(def top :top)
+(def bottom :bottom)
+
+;; ---------------------------------------------------------------------------
+;; Box Value Expansion (CSS-style)
+;; ---------------------------------------------------------------------------
+
+(defn expand-box-values
+  "Expand 1-4 values to [top right bottom left] (CSS box model).
+
+   1 value:  [a]       -> [a a a a]
+   2 values: [a b]     -> [a b a b]
+   3 values: [a b c]   -> [a b c b]
+   4 values: [a b c d] -> [a b c d]"
+  [values]
+  (case (count values)
+    1 (let [a (first values)] [a a a a])
+    2 (let [[a b] values] [a b a b])
+    3 (let [[a b c] values] [a b c b])
+    4 (vec values)
+    (throw (ex-info "Expected 1-4 values" {:values values}))))
+
+;; ---------------------------------------------------------------------------
+;; Text Measurement
+;; ---------------------------------------------------------------------------
+
+(defn- split-lines
+  "Split text into lines, handling empty strings."
+  [s]
+  (if (empty? s)
+    [""]
+    (str/split-lines s)))
+
+(defn- widest-line
+  "Get the width of the widest line in text."
+  [s]
+  (reduce max 0 (map w/string-width (split-lines s))))
+
+(defn- line-count
+  "Count lines in text."
+  [s]
+  (count (split-lines s)))
+
+(defn- styled-spaces
+  "Create a string of N spaces with optional background color."
+  [n bg]
+  (let [spaces (apply str (repeat n " "))]
+    (if bg
+      (c/styled-str spaces :bg bg)
+      spaces)))
+
+;; ---------------------------------------------------------------------------
+;; Padding
+;; ---------------------------------------------------------------------------
+
+(defn pad
+  "Add padding around text.
+
+   Accepts either:
+   - (pad text [top right bottom left])
+   - (pad text top right bottom left)
+
+   Options:
+     :bg - Background color for padding"
+  ([text values] (apply pad text values))
+  ([text top-pad right-pad bottom-pad left-pad & {:keys [bg]}]
+   (let [lines (split-lines text)
+         content-width (widest-line text)
+         full-width (+ left-pad content-width right-pad)
+         ;; Wrap line with padding
+         wrap-line (fn [line]
+                     (let [line-width (w/string-width line)
+                           right-pad-count (+ right-pad (- content-width line-width))]
+                       (str (styled-spaces left-pad bg) line (styled-spaces right-pad-count bg))))
+         ;; Create top/bottom padding lines
+         pad-line (styled-spaces full-width bg)]
+     (str/join
+      "\n"
+      (concat
+       (repeat top-pad pad-line)
+       (map wrap-line lines)
+       (repeat bottom-pad pad-line))))))
+
+;; ---------------------------------------------------------------------------
+;; Margin
+;; ---------------------------------------------------------------------------
+
+(defn margin
+  "Add margin around text.
+
+   Accepts either:
+   - (margin text [top right bottom left])
+   - (margin text top right bottom left)
+
+   Options:
+     :bg - Background color for margin"
+  ([text values] (apply margin text values))
+  ([text top-margin right-margin bottom-margin left-margin & {:keys [bg]}]
+   (let [lines (split-lines text)
+         content-width (widest-line text)
+         full-width (+ left-margin content-width right-margin)
+         ;; Wrap line with margin
+         wrap-line (fn [line]
+                     (let [line-width (w/string-width line)
+                           right-margin-count (+ right-margin (- content-width line-width))]
+                       (str (styled-spaces left-margin bg)
+                            line
+                            (styled-spaces right-margin-count bg))))
+         ;; Create top/bottom margin lines
+         margin-line (styled-spaces full-width bg)]
+     (str/join
+      "\n"
+      (concat
+       (repeat top-margin margin-line)
+       (map wrap-line lines)
+       (repeat bottom-margin margin-line))))))
+
+;; ---------------------------------------------------------------------------
+;; Horizontal Alignment
+;; ---------------------------------------------------------------------------
+
+(defn align-horizontal
+  "Align text horizontally within a given width.
+
+   Position can be :left, :center, or :right.
+
+   Options:
+     :bg - Background color for fill"
+  [text width position & {:keys [bg]}]
+  (str/join
+   "\n"
+   (for [line (split-lines text)]
+     (let [line-width (w/string-width line)
+           total-pad (max 0 (- width line-width))
+           [left-pad right-pad] (case position
+                                  :left [0 total-pad]
+                                  :right [total-pad 0]
+                                  :center [(quot total-pad 2)
+                                           (- total-pad (quot total-pad 2))])]
+       (str (styled-spaces left-pad bg)
+            line
+            (styled-spaces right-pad bg))))))
+
+;; ---------------------------------------------------------------------------
+;; Vertical Alignment
+;; ---------------------------------------------------------------------------
+
+(defn align-vertical
+  "Align text vertically within a given height.
+
+   Position can be :top, :center, or :bottom."
+  [text height position]
+  (let [lines (split-lines text)
+        current-height (count lines)
+        total-pad (max 0 (- height current-height))
+        [top-pad bottom-pad] (case position
+                               :top [0 total-pad]
+                               :bottom [total-pad 0]
+                               :center [(quot total-pad 2)
+                                        (- total-pad (quot total-pad 2))])
+        empty-lines (repeat total-pad "")]
+    (str/join
+     "\n"
+     (concat
+      (take top-pad empty-lines)
+      lines
+      (take bottom-pad empty-lines)))))
+
+;; ---------------------------------------------------------------------------
+;; Joining
+;; ---------------------------------------------------------------------------
+
+(defn join-horizontal
+  "Join multiple text blocks horizontally.
+
+   Position specifies vertical alignment: :top, :center, or :bottom."
+  [position & texts]
+  (let [blocks (map split-lines texts)
+        heights (map count blocks)
+        max-height (reduce max 0 heights)
+        ;; Pad each block to same height
+        padded-blocks (for [block blocks]
+                        (let [block-height (count block)
+                              pad-count (- max-height block-height)
+                              width (reduce max 0 (map w/string-width block))
+                              empty-line (apply str (repeat width " "))
+                              [top-pad bottom-pad] (case position
+                                                     :top [0 pad-count]
+                                                     :bottom [pad-count 0]
+                                                     :center [(quot pad-count 2)
+                                                              (- pad-count (quot pad-count 2))])]
+                          (vec (concat
+                                (repeat top-pad empty-line)
+                                block
+                                (repeat bottom-pad empty-line)))))]
+    (str/join
+     "\n"
+     (for [i (range max-height)]
+       (str/join (map #(nth % i "") padded-blocks))))))
+
+(defn join-vertical
+  "Join multiple text blocks vertically.
+
+   Position specifies horizontal alignment: :left, :center, or :right."
+  [position & texts]
+  (let [blocks (map split-lines texts)
+        widths (for [block blocks]
+                 (reduce max 0 (map w/string-width block)))
+        max-width (reduce max 0 widths)
+        ;; Pad each block to same width
+        padded-blocks (for [block blocks]
+                        (for [line block]
+                          (let [line-width (w/string-width line)
+                                pad-count (- max-width line-width)
+                                [left-pad right-pad] (case position
+                                                       :left [0 pad-count]
+                                                       :right [pad-count 0]
+                                                       :center [(quot pad-count 2)
+                                                                (- pad-count (quot pad-count 2))])]
+                            (str (apply str (repeat left-pad " "))
+                                 line
+                                 (apply str (repeat right-pad " "))))))]
+    (str/join "\n" (apply concat padded-blocks))))
+(ns charm.style.border
+  "Border rendering for styled boxes.
+
+   Provides predefined border styles and functions for
+   rendering borders around text content."
+  (:require [charm.ansi.width :as w]
+            [charm.style.color :as c]
+            [clojure.string :as str]))
+
+;; ---------------------------------------------------------------------------
+;; Border Definitions
+;; ---------------------------------------------------------------------------
+
+(defn border
+  "Create a border definition.
+
+   Options:
+     :top, :bottom, :left, :right - Edge characters
+     :top-left, :top-right, :bottom-left, :bottom-right - Corner characters"
+  [{:keys [top bottom left right
+           top-left top-right bottom-left bottom-right]}]
+  {:top top
+   :bottom bottom
+   :left left
+   :right right
+   :top-left top-left
+   :top-right top-right
+   :bottom-left bottom-left
+   :bottom-right bottom-right})
+
+;; ---------------------------------------------------------------------------
+;; Standard Border Styles
+;; ---------------------------------------------------------------------------
+
+(def no-border
+  "No border (empty strings)."
+  (border {:top "" :bottom "" :left "" :right ""
+           :top-left "" :top-right "" :bottom-left "" :bottom-right ""}))
+
+(def normal
+  "Normal single-line border."
+  (border {:top "─" :bottom "─" :left "│" :right "│"
+           :top-left "┌" :top-right "┐" :bottom-left "└" :bottom-right "┘"}))
+
+(def rounded
+  "Rounded corner border."
+  (border {:top "─" :bottom "─" :left "│" :right "│"
+           :top-left "╭" :top-right "╮" :bottom-left "╰" :bottom-right "╯"}))
+
+(def block
+  "Block/filled border."
+  (border {:top "█" :bottom "█" :left "█" :right "█"
+           :top-left "█" :top-right "█" :bottom-left "█" :bottom-right "█"}))
+
+(def outer-half-block
+  "Outer half-block border."
+  (border {:top "▀" :bottom "▄" :left "▌" :right "▐"
+           :top-left "▛" :top-right "▜" :bottom-left "▙" :bottom-right "▟"}))
+
+(def inner-half-block
+  "Inner half-block border."
+  (border {:top "▄" :bottom "▀" :left "▐" :right "▌"
+           :top-left "▗" :top-right "▖" :bottom-left "▝" :bottom-right "▘"}))
+
+(def thick
+  "Thick double-line border."
+  (border {:top "━" :bottom "━" :left "┃" :right "┃"
+           :top-left "┏" :top-right "┓" :bottom-left "┗" :bottom-right "┛"}))
+
+(def double-border
+  "Double-line border."
+  (border {:top "═" :bottom "═" :left "║" :right "║"
+           :top-left "╔" :top-right "╗" :bottom-left "╚" :bottom-right "╝"}))
+
+(def hidden
+  "Hidden border (spaces)."
+  (border {:top " " :bottom " " :left " " :right " "
+           :top-left " " :top-right " " :bottom-left " " :bottom-right " "}))
+
+;; ---------------------------------------------------------------------------
+;; Border Rendering
+;; ---------------------------------------------------------------------------
+
+(defn- max-char-width
+  "Get the display width of a border character string.
+   For typical single-grapheme border characters, this equals string-width."
+  [s]
+  (w/string-width s))
+
+(defn- render-horizontal-edge
+  "Render a horizontal border edge (top or bottom)."
+  [left-corner middle right-corner width]
+  (let [middle (if (empty? middle) " " middle)
+        left-width (w/string-width left-corner)
+        right-width (w/string-width right-corner)
+        middle-width (- width left-width right-width)
+        pattern-width (w/string-width middle)]
+    (loop [result (StringBuilder. ^String left-corner)
+           current-width (long 0)]
+      (if (>= current-width middle-width)
+        (str result right-corner)
+        (do
+          (.append result middle)
+          (recur result (+ current-width pattern-width)))))))
+
+(defn- style-text
+  "Apply foreground and background color to text."
+  [text fg bg]
+  (c/styled-str text :fg fg :bg bg))
+
+(defn apply-border
+  "Apply a border around text content.
+
+   Options:
+     :border      - Border definition (default: normal)
+     :top?        - Show top border (default: true)
+     :right?      - Show right border (default: true)
+     :bottom?     - Show bottom border (default: true)
+     :left?       - Show left border (default: true)
+     :fg          - Border foreground color
+     :bg          - Border background color"
+  [text & {:keys [border top? right? bottom? left? fg bg]
+           :or {border normal
+                top? true right? true bottom? true left? true}}]
+  (let [lines (str/split-lines text)
+        ;; Calculate content width
+        content-width (reduce max 0 (map w/string-width lines))
+        ;; Get border parts
+        {:keys [top bottom left right
+                top-left top-right bottom-left bottom-right]} border
+        ;; Apply defaults for missing corners/edges
+        left (if (and left? (empty? left)) " " left)
+        right (if (and right? (empty? right)) " " right)
+        top-left (if (and top? left? (empty? top-left)) " " top-left)
+        top-right (if (and top? right? (empty? top-right)) " " top-right)
+        bottom-left (if (and bottom? left? (empty? bottom-left)) " " bottom-left)
+        bottom-right (if (and bottom? right? (empty? bottom-right)) " " bottom-right)
+        ;; Calculate total width including borders
+        left-width (if left? (max-char-width left) 0)
+        right-width (if right? (max-char-width right) 0)
+        total-width (+ content-width left-width right-width)
+        ;; Style helper
+        style-border (fn [s] (if (or fg bg) (style-text s fg bg) s))]
+    (str/join
+     "\n"
+     (concat
+      ;; Top border
+      (when top?
+        [(style-border
+          (render-horizontal-edge
+           (if left? top-left "")
+           top
+           (if right? top-right "")
+           total-width))])
+      ;; Content lines with side borders (padded to equal width)
+      (for [line lines]
+        (let [pad-count (- content-width (w/string-width line))
+              padded (if (pos? pad-count)
+                       (str line (apply str (repeat pad-count " ")))
+                       line)]
+          (str (when left? (style-border left))
+               padded
+               (when right? (style-border right)))))
+      ;; Bottom border
+      (when bottom?
+        [(style-border
+          (render-horizontal-edge
+           (if left? bottom-left "")
+           bottom
+           (if right? bottom-right "")
+           total-width))])))))
+
+;; ---------------------------------------------------------------------------
+;; Border Size Calculation
+;; ---------------------------------------------------------------------------
+
+(defn border-width
+  "Calculate the total horizontal width added by a border."
+  [border & {:keys [left? right?] :or {left? true right? true}}]
+  (+ (if left? (max-char-width (:left border)) 0)
+     (if right? (max-char-width (:right border)) 0)))
+
+(defn border-height
+  "Calculate the total vertical height added by a border."
+  [& {:keys [top? bottom?] :or {top? true bottom? true}}]
+  (+ (if top? 1 0)
+     (if bottom? 1 0)))
+(ns charm.style.core
+  "Main styling API.
+
+   Create styles as maps and apply them to text.
+
+   Example:
+     (def my-style (style :fg (rgb 255 0 0) :bold true :padding [1 2]))
+     (render my-style \"Hello!\")  ; => styled text"
+  (:require [charm.style.color :as c]
+            [charm.style.border :as b]
+            [charm.style.layout :as l]
+            [charm.ansi.width :as w]
+            [clojure.string :as str])
+  (:import [org.jline.utils AttributedString AttributedStringBuilder AttributedStyle]))
+
+;; ---------------------------------------------------------------------------
+;; Style Definition
+;; ---------------------------------------------------------------------------
+
+(defn style
+  "Create a style map.
+
+   Options:
+     ;; Colors
+     :fg         - Foreground color
+     :bg         - Background color
+
+     ;; Text attributes
+     :bold       - Bold text
+     :italic     - Italic text
+     :underline  - Underline text
+     :blink      - Blinking text
+     :faint      - Faint/dim text
+     :reverse    - Reverse video
+
+     ;; Dimensions
+     :width      - Fixed width (pads/truncates)
+     :height     - Fixed height
+
+     ;; Alignment
+     :align      - Horizontal alignment (:left :center :right)
+     :valign     - Vertical alignment (:top :center :bottom)
+
+     ;; Spacing
+     :padding    - Padding [top right bottom left] or single value
+     :margin     - Margin [top right bottom left] or single value
+
+     ;; Border
+     :border     - Border style (from charm.style.border)
+     :border-fg  - Border foreground color
+     :border-bg  - Border background color
+
+     ;; Rendering
+     :inline     - Remove newlines when true"
+  [& {:as opts}]
+  (merge
+   {:fg nil
+    :bg nil
+    :bold false
+    :italic false
+    :underline false
+    :blink false
+    :faint false
+    :reverse false
+    :width nil
+    :height nil
+    :align :left
+    :valign :top
+    :padding nil
+    :margin nil
+    :border nil
+    :border-fg nil
+    :border-bg nil
+    :inline false}
+   opts))
+
+;; ---------------------------------------------------------------------------
+;; Style Modifiers
+;; ---------------------------------------------------------------------------
+
+(defn with-fg
+  "Set foreground color."
+  [s color]
+  (assoc s :fg color))
+
+(defn with-bg
+  "Set background color."
+  [s color]
+  (assoc s :bg color))
+
+(defn with-bold
+  "Set bold."
+  [s] (assoc s :bold true))
+
+(defn with-italic
+  "Set italic."
+  [s] (assoc s :italic true))
+
+(defn with-underline
+  "Set underline."
+  [s] (assoc s :underline true))
+
+(defn with-padding
+  "Set padding. Accepts [t r b l] or single value."
+  [s padding]
+  (assoc s :padding (if (number? padding) [padding] (vec padding))))
+
+(defn with-margin
+  "Set margin. Accepts [t r b l] or single value."
+  [s margin]
+  (assoc s :margin (if (number? margin) [margin] (vec margin))))
+
+(defn with-border
+  "Set border style."
+  [s border-style]
+  (assoc s :border border-style))
+
+(defn with-width
+  "Set fixed width."
+  [s width]
+  (assoc s :width width))
+
+(defn with-height
+  "Set fixed height."
+  [s height]
+  (assoc s :height height))
+
+(defn with-align
+  "Set horizontal alignment."
+  [s align]
+  (assoc s :align align))
+
+(defn with-valign
+  "Set vertical alignment."
+  [s valign]
+  (assoc s :valign valign))
+
+;; ---------------------------------------------------------------------------
+;; ANSI Sequence Generation (via JLine AttributedStyle)
+;; ---------------------------------------------------------------------------
+
+(defn style->attributed-style
+  "Convert style map to JLine AttributedStyle.
+
+   Useful for direct AttributedString construction:
+     (AttributedString. text (style->attributed-style my-style))"
+  ^AttributedStyle [{:keys [fg bg bold italic underline blink faint reverse]}]
+  (cond-> AttributedStyle/DEFAULT
+    bold      (.bold)
+    faint     (.faint)
+    italic    (.italic)
+    underline (.underline)
+    blink     (.blink)
+    reverse   (.inverse)
+    fg        (c/apply-color-fg fg)
+    bg        (c/apply-color-bg bg)))
+
+(defn attributed-string
+  "Create a JLine AttributedString with the given style applied.
+
+   This avoids the ANSI parse/unparse cycle when building content
+   that will be rendered directly via JLine's Display.
+
+   For single lines without layout (padding, border, margin):
+     (attributed-string my-style \"Hello!\")
+
+   For multiple parts with different styles:
+     (-> (AttributedStringBuilder.)
+         (.styled (style->attributed-style style1) \"part1\")
+         (.styled (style->attributed-style style2) \"part2\")
+         (.toAttributedString))"
+  ^AttributedString [style-map text]
+  (let [attr-style (style->attributed-style style-map)]
+    (AttributedString. ^String text attr-style)))
+
+(defn- apply-text-style
+  "Apply text styling (colors and attributes) to a string."
+  [text style]
+  (let [attr-style (style->attributed-style style)]
+    (if (= attr-style AttributedStyle/DEFAULT)
+      text
+      (->> (str/split-lines text)
+           (map #(.toAnsi (AttributedString. ^String % attr-style)))
+           (str/join "\n")))))
+
+;; ---------------------------------------------------------------------------
+;; Rendering
+;; ---------------------------------------------------------------------------
+
+(defn render
+  "Render text with a style applied.
+
+   (render style \"text\")
+   (render style \"multiple\" \"strings\")"
+  [style & strings]
+  (let [text (str/join " " strings)
+        {:keys [width height align valign padding margin
+                border border-fg border-bg inline bg]} style
+
+        ;; Handle inline mode
+        text (if inline
+               (str/replace text #"\n" "")
+               text)
+
+        ;; Apply text styling
+        text (apply-text-style text style)
+
+        ;; Apply padding
+        text (if padding
+               (let [[t r b l] (l/expand-box-values padding)]
+                 (l/pad text t r b l :bg bg))
+               text)
+
+        ;; Apply vertical alignment if height specified
+        text (if height
+               (l/align-vertical text height valign)
+               text)
+
+        ;; Apply horizontal alignment if width specified
+        text (if width
+               (l/align-horizontal text width align :bg bg)
+               text)
+
+        ;; Apply border
+        text (if border
+               (b/apply-border text
+                               :border border
+                               :fg border-fg
+                               :bg border-bg)
+               text)
+
+        ;; Apply margin
+        text (if margin
+               (let [[t r b l] (l/expand-box-values margin)]
+                 (l/margin text t r b l))
+               text)]
+    text))
+
+;; ---------------------------------------------------------------------------
+;; Convenience Functions
+;; ---------------------------------------------------------------------------
+
+(defn styled
+  "Apply style directly to text. Shorthand for (render (style opts...) text).
+
+   (styled \"hello\" :fg (rgb 255 0 0) :bold true)"
+  [text & style-opts]
+  (render (apply style style-opts) text))
+
+;; Re-export commonly used functions for convenience
+(def rgb c/rgb)
+(def hex c/hex)
+(def ansi c/ansi)
+(def ansi256 c/ansi256)
+
+;; Common colors
+(def black c/black)
+(def red c/red)
+(def green c/green)
+(def yellow c/yellow)
+(def blue c/blue)
+(def magenta c/magenta)
+(def cyan c/cyan)
+(def white c/white)
+
+;; Border styles
+(def normal-border b/normal)
+(def rounded-border b/rounded)
+(def thick-border b/thick)
+(def double-border b/double-border)
+(def hidden-border b/hidden)
+
+;; Join functions
+(def join-horizontal l/join-horizontal)
+(def join-vertical l/join-vertical)
+
+;; Text width utilities
+(def string-width w/string-width)
+(def truncate w/truncate)
+(def pad-right w/pad-right)
+(def pad-left w/pad-left)
+(def strip-ansi w/strip-ansi)
+
+;; ---------------------------------------------------------------------------
+;; Frame Size Calculation
+;; ---------------------------------------------------------------------------
+
+(defn frame-size
+  "Calculate the frame size (padding + border + margin) of a style.
+   Returns [width height]."
+  [{:keys [padding margin border]}]
+  (let [[pt pr pb pl] (if padding (l/expand-box-values padding) [0 0 0 0])
+        [mt mr mb ml] (if margin (l/expand-box-values margin) [0 0 0 0])
+        border-h (if border (b/border-width border) 0)
+        border-v (if border (b/border-height) 0)]
+    [(+ pl pr ml mr border-h)
+     (+ pt pb mt mb border-v)]))
+(ns charm.message
+  "Message types for charm.clj TUI applications.
+
+   Messages are plain maps with a :type key for easy pattern matching.
+   Use factory functions to create messages and predicates to check types."
+  (:require
+   [clojure.string :as string]))
+
+;; ---------------------------------------------------------------------------
+;; Message Factories
+;; ---------------------------------------------------------------------------
+
+(defn key-press
+  "Create a key press message.
+
+   Options:
+     :alt   - Alt key modifier (default false)
+     :ctrl  - Ctrl key modifier (default false)
+     :shift - Shift key modifier (default false)"
+  [key & {:keys [alt ctrl shift]
+          :or {alt false ctrl false shift false}}]
+  {:type :key-press
+   :key key
+   :alt alt
+   :ctrl ctrl
+   :shift shift})
+
+(defn window-size
+  "Create a window size message."
+  [width height]
+  {:type :window-size
+   :width width
+   :height height})
+
+(defn quit
+  "Create a quit message to exit the program."
+  []
+  {:type :quit})
+
+(defn error
+  "Create an error message."
+  [throwable]
+  {:type :error
+   :error throwable})
+
+(defn mouse
+  "Create a mouse event message.
+
+   Action is one of: :press :release :motion :wheel-up :wheel-down
+   Button is one of: :left :middle :right :none"
+  [action button x y & {:keys [alt ctrl shift]
+                        :or {alt false ctrl false shift false}}]
+  {:type :mouse
+   :action action
+   :button button
+   :x x
+   :y y
+   :alt alt
+   :ctrl ctrl
+   :shift shift})
+
+(defn focus
+  "Create a focus gained message."
+  []
+  {:type :focus})
+
+(defn blur
+  "Create a focus lost (blur) message."
+  []
+  {:type :blur})
+
+;; ---------------------------------------------------------------------------
+;; Type Predicates
+;; ---------------------------------------------------------------------------
+
+(defn msg-type
+  "Get the type of a message."
+  [msg]
+  (:type msg))
+
+(defn key-press?
+  "Check if message is a key press."
+  [msg]
+  (= :key-press (:type msg)))
+
+(defn window-size?
+  "Check if message is a window size change."
+  [msg]
+  (= :window-size (:type msg)))
+
+(defn quit?
+  "Check if message is a quit signal."
+  [msg]
+  (= :quit (:type msg)))
+
+(defn error?
+  "Check if message is an error."
+  [msg]
+  (= :error (:type msg)))
+
+(defn mouse?
+  "Check if message is a mouse event."
+  [msg]
+  (= :mouse (:type msg)))
+
+(defn focus?
+  "Check if message is a focus event."
+  [msg]
+  (= :focus (:type msg)))
+
+(defn blur?
+  "Check if message is a blur event."
+  [msg]
+  (= :blur (:type msg)))
+
+;; ---------------------------------------------------------------------------
+;; Key Helpers
+;; ---------------------------------------------------------------------------
+
+(defn key-match?
+  "Check if a key-press message matches the given key.
+
+   Key can be:
+   - A string like \"q\", \"a\" (matches character keys)
+   - A keyword like :enter, :up, :tab (matches special keys)
+   - A pattern like \"ctrl+c\" (matches with modifiers)"
+  [msg key]
+  (when (key-press? msg)
+    (let [msg-key (:key msg)]
+      (cond
+        ;; Pattern with modifiers like "ctrl+c"
+        (and (string? key) (string/includes? key "+"))
+        (let [parts (string/split (string/lower-case key) #"\+")
+              mods (set (butlast parts))
+              key-part (last parts)]
+          (and (if (contains? mods "ctrl") (:ctrl msg) (not (:ctrl msg)))
+               (if (contains? mods "alt") (:alt msg) (not (:alt msg)))
+               (if (contains? mods "shift") (:shift msg) (not (:shift msg)))
+               (or (= key-part (if (keyword? msg-key) (name msg-key) msg-key))
+                   (= key-part (str msg-key)))))
+
+        ;; Keyword matches keyword or string
+        (keyword? key)
+        (or (= key msg-key)
+            (= (name key) msg-key))
+
+        ;; String matches string or keyword name
+        (string? key)
+        (or (= key msg-key)
+            (= key (when (keyword? msg-key) (name msg-key))))
+
+        :else false))))
+
+(defn ctrl?
+  "Check if ctrl modifier is set."
+  [msg]
+  (:ctrl msg false))
+
+(defn alt?
+  "Check if alt modifier is set."
+  [msg]
+  (:alt msg false))
+
+(defn shift?
+  "Check if shift modifier is set."
+  [msg]
+  (:shift msg false))
+
+;; ---------------------------------------------------------------------------
+;; Mouse Helpers
+;; ---------------------------------------------------------------------------
+
+(defn click?
+  "Check if a mouse message is a click (press action)."
+  [msg]
+  (and (mouse? msg) (= :press (:action msg))))
+
+(defn release?
+  "Check if a mouse message is a release."
+  [msg]
+  (and (mouse? msg) (= :release (:action msg))))
+
+(defn motion?
+  "Check if a mouse message is motion (drag)."
+  [msg]
+  (and (mouse? msg) (= :motion (:action msg))))
+
+(defn left-click?
+  "Check if a mouse message is a left click."
+  [msg]
+  (and (click? msg) (= :left (:button msg))))
+
+(defn right-click?
+  "Check if a mouse message is a right click."
+  [msg]
+  (and (click? msg) (= :right (:button msg))))
+
+(defn middle-click?
+  "Check if a mouse message is a middle click."
+  [msg]
+  (and (click? msg) (= :middle (:button msg))))
+
+(defn wheel-up?
+  "Check if a mouse message is a wheel up event."
+  [msg]
+  (and (mouse? msg) (= :wheel-up (:action msg))))
+
+(defn wheel-down?
+  "Check if a mouse message is a wheel down event."
+  [msg]
+  (and (mouse? msg) (= :wheel-down (:action msg))))
+
+(defn wheel?
+  "Check if a mouse message is any wheel event."
+  [msg]
+  (or (wheel-up? msg) (wheel-down? msg)))
+(ns charm.components.text-input
+  "Text input component with cursor movement and editing.
+
+   Usage:
+     (def my-input (text-input :prompt \"Name: \"))
+
+     ;; In update function:
+     (text-input-update my-input msg)
+
+     ;; In view function:
+     (text-input-view my-input)"
+  (:require [charm.style.core :as style]
+            [charm.message :as msg]
+            [clojure.string :as str]))
+
+;; ---------------------------------------------------------------------------
+;; Echo Modes
+;; ---------------------------------------------------------------------------
+
+(def echo-normal :normal)
+(def echo-password :password)
+(def echo-none :none)
+
+;; ---------------------------------------------------------------------------
+;; Key Bindings
+;; ---------------------------------------------------------------------------
+
+(def ^:private default-keys
+  "Default key bindings for text input."
+  {:character-forward    ["right" "ctrl+f"]
+   :character-backward   ["left" "ctrl+b"]
+   :word-forward         ["alt+right" "ctrl+right" "alt+f"]
+   :word-backward        ["alt+left" "ctrl+left" "alt+b"]
+   :delete-word-backward ["alt+backspace" "ctrl+w"]
+   :delete-word-forward  ["alt+delete" "alt+d"]
+   :delete-after-cursor  ["ctrl+k"]
+   :delete-before-cursor ["ctrl+u"]
+   :delete-char-backward ["backspace" "ctrl+h"]
+   :delete-char-forward  ["delete" "ctrl+d"]
+   :line-start           ["home" "ctrl+a"]
+   :line-end             ["end" "ctrl+e"]})
+
+(defn- matches-binding?
+  "Check if a message matches any key in a binding."
+  [m binding]
+  (some #(msg/key-match? m %) binding))
+
+;; ---------------------------------------------------------------------------
+;; Text Input Creation
+;; ---------------------------------------------------------------------------
+
+(defn text-input
+  "Create a text input component.
+
+   Options:
+     :prompt           - Prompt string (default \"> \")
+     :placeholder      - Placeholder text when empty
+     :value            - Initial value (default \"\")
+     :echo-mode        - :normal, :password, or :none (default :normal)
+     :echo-char        - Character for password mode (default \\*)
+     :char-limit       - Maximum characters (0 = unlimited)
+     :width            - Display width (0 = unlimited)
+     :prompt-style     - Style for prompt
+     :text-style       - Style for text
+     :placeholder-style - Style for placeholder
+     :cursor-style     - Style for cursor
+     :focused          - Start focused (default true)
+     :id               - Unique ID"
+  [& {:keys [prompt placeholder value echo-mode echo-char char-limit width
+             prompt-style text-style placeholder-style cursor-style
+             focused id]
+      :or {prompt "> "
+           value ""
+           echo-mode :normal
+           echo-char \*
+           char-limit 0
+           width 0
+           focused true
+           id (rand-int 1000000)}}]
+  {:type :text-input
+   :id id
+   :prompt prompt
+   :placeholder placeholder
+   :value (vec value)  ; Store as vector of chars for efficient editing
+   :pos (count value)  ; Cursor position
+   :echo-mode echo-mode
+   :echo-char echo-char
+   :char-limit char-limit
+   :width width
+   :offset 0           ; View offset for scrolling
+   :focused focused
+   :prompt-style prompt-style
+   :text-style text-style
+   :placeholder-style (or placeholder-style
+                          (style/style :fg 240))
+   :cursor-style (or cursor-style
+                     (style/style :reverse true))
+   :keys default-keys})
+
+;; ---------------------------------------------------------------------------
+;; Text Input Accessors
+;; ---------------------------------------------------------------------------
+
+(defn value
+  "Get the current value as a string."
+  [input]
+  (apply str (:value input)))
+
+(defn set-value
+  "Set the value and move cursor to end."
+  [input v]
+  (let [chars (vec v)
+        chars (if (and (pos? (:char-limit input))
+                       (> (count chars) (:char-limit input)))
+                (subvec chars 0 (:char-limit input))
+                chars)]
+    (-> input
+        (assoc :value chars)
+        (assoc :pos (count chars)))))
+
+(defn position
+  "Get cursor position."
+  [input]
+  (:pos input))
+
+(defn focused?
+  "Check if input is focused."
+  [input]
+  (:focused input))
+
+(defn focus
+  "Focus the input."
+  [input]
+  (assoc input :focused true))
+
+(defn blur
+  "Blur (unfocus) the input."
+  [input]
+  (assoc input :focused false))
+
+(defn reset
+  "Clear the input value."
+  [input]
+  (-> input
+      (assoc :value [])
+      (assoc :pos 0)
+      (assoc :offset 0)))
+
+;; ---------------------------------------------------------------------------
+;; Cursor Movement
+;; ---------------------------------------------------------------------------
+
+(defn- clamp [n min-val max-val]
+  (max min-val (min max-val n)))
+
+(defn- set-cursor
+  "Set cursor position, clamping to valid range."
+  [input pos]
+  (assoc input :pos (clamp pos 0 (count (:value input)))))
+
+(defn cursor-start
+  "Move cursor to start of input."
+  [input]
+  (set-cursor input 0))
+
+(defn cursor-end
+  "Move cursor to end of input."
+  [input]
+  (set-cursor input (count (:value input))))
+
+(defn- whitespace? [c]
+  (Character/isWhitespace (char c)))
+
+(defn- word-backward
+  "Move cursor backward one word."
+  [input]
+  (let [{:keys [value pos]} input]
+    (if (or (zero? pos) (empty? value))
+      input
+      (loop [i (dec pos)]
+        (cond
+          (neg? i)
+          (set-cursor input 0)
+
+          ;; Skip whitespace
+          (whitespace? (nth value i))
+          (recur (dec i))
+
+          ;; Found non-whitespace, find word start
+          :else
+          (loop [j i]
+            (if (or (neg? j) (whitespace? (nth value j)))
+              (set-cursor input (inc j))
+              (recur (dec j)))))))))
+
+(defn- word-forward
+  "Move cursor forward one word."
+  [input]
+  (let [{:keys [value pos]} input
+        len (count value)]
+    (if (or (>= pos len) (empty? value))
+      input
+      (loop [i pos]
+        (cond
+          (>= i len)
+          (set-cursor input len)
+
+          ;; Skip whitespace
+          (whitespace? (nth value i))
+          (recur (inc i))
+
+          ;; Found non-whitespace, find word end
+          :else
+          (loop [j i]
+            (if (or (>= j len) (whitespace? (nth value j)))
+              (set-cursor input j)
+              (recur (inc j)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Text Editing
+;; ---------------------------------------------------------------------------
+
+(defn- delete-char-backward
+  "Delete character before cursor."
+  [input]
+  (let [{:keys [value pos]} input]
+    (if (and (pos? pos) (seq value))
+      (-> input
+          (assoc :value (into (subvec value 0 (dec pos))
+                              (subvec value pos)))
+          (update :pos dec))
+      input)))
+
+(defn- delete-char-forward
+  "Delete character after cursor."
+  [input]
+  (let [{:keys [value pos]} input]
+    (if (and (< pos (count value)) (seq value))
+      (assoc input :value (into (subvec value 0 pos)
+                                (subvec value (inc pos))))
+      input)))
+
+(defn- delete-word-backward
+  "Delete word before cursor."
+  [input]
+  (let [{:keys [value pos]} input]
+    (if (or (zero? pos) (empty? value))
+      input
+      (let [new-input (word-backward input)
+            new-pos (:pos new-input)]
+        (-> input
+            (assoc :value (into (subvec value 0 new-pos)
+                                (subvec value pos)))
+            (assoc :pos new-pos))))))
+
+(defn- delete-word-forward
+  "Delete word after cursor."
+  [input]
+  (let [{:keys [value pos]} input]
+    (if (or (>= pos (count value)) (empty? value))
+      input
+      (let [new-input (word-forward input)
+            new-pos (:pos new-input)]
+        (assoc input :value (into (subvec value 0 pos)
+                                  (subvec value new-pos)))))))
+
+(defn- delete-before-cursor
+  "Delete everything before cursor."
+  [input]
+  (let [{:keys [value pos]} input]
+    (-> input
+        (assoc :value (subvec value pos))
+        (assoc :pos 0)
+        (assoc :offset 0))))
+
+(defn- delete-after-cursor
+  "Delete everything after cursor."
+  [input]
+  (let [{:keys [value pos]} input]
+    (assoc input :value (subvec value 0 pos))))
+
+(defn- insert-chars
+  "Insert characters at cursor position."
+  [input chars]
+  (let [{:keys [value pos char-limit]} input
+        ;; Filter out control characters except for printable ones
+        chars (filterv #(or (>= (int %) 32) (= % \tab)) chars)
+        ;; Apply char limit
+        chars (if (and (pos? char-limit)
+                       (> (+ (count value) (count chars)) char-limit))
+                (subvec chars 0 (max 0 (- char-limit (count value))))
+                chars)]
+    (if (empty? chars)
+      input
+      (-> input
+          (assoc :value (into (into (subvec value 0 pos) chars)
+                              (subvec value pos)))
+          (update :pos + (count chars))))))
+
+;; ---------------------------------------------------------------------------
+;; Text Input Update
+;; ---------------------------------------------------------------------------
+
+(defn text-input-update
+  "Update text input state based on a message.
+   Returns [new-input cmd] or [input nil] if message not handled."
+  [input msg]
+  (if-not (:focused input)
+    [input nil]
+    (let [keys (:keys input)]
+      (cond
+        ;; Character backward (left arrow)
+        (matches-binding? msg (:character-backward keys))
+        [(set-cursor input (dec (:pos input))) nil]
+
+        ;; Character forward (right arrow)
+        (matches-binding? msg (:character-forward keys))
+        [(set-cursor input (inc (:pos input))) nil]
+
+        ;; Word backward
+        (matches-binding? msg (:word-backward keys))
+        [(word-backward input) nil]
+
+        ;; Word forward
+        (matches-binding? msg (:word-forward keys))
+        [(word-forward input) nil]
+
+        ;; Line start
+        (matches-binding? msg (:line-start keys))
+        [(cursor-start input) nil]
+
+        ;; Line end
+        (matches-binding? msg (:line-end keys))
+        [(cursor-end input) nil]
+
+        ;; Delete char backward (backspace)
+        (matches-binding? msg (:delete-char-backward keys))
+        [(delete-char-backward input) nil]
+
+        ;; Delete char forward (delete)
+        (matches-binding? msg (:delete-char-forward keys))
+        [(delete-char-forward input) nil]
+
+        ;; Delete word backward
+        (matches-binding? msg (:delete-word-backward keys))
+        [(delete-word-backward input) nil]
+
+        ;; Delete word forward
+        (matches-binding? msg (:delete-word-forward keys))
+        [(delete-word-forward input) nil]
+
+        ;; Delete before cursor
+        (matches-binding? msg (:delete-before-cursor keys))
+        [(delete-before-cursor input) nil]
+
+        ;; Delete after cursor
+        (matches-binding? msg (:delete-after-cursor keys))
+        [(delete-after-cursor input) nil]
+
+        ;; Regular character input
+        (and (msg/key-press? msg)
+             (string? (:key msg))
+             (not (:ctrl msg))
+             (not (:alt msg)))
+        [(insert-chars input (vec (:key msg))) nil]
+
+        ;; Not handled
+        :else
+        [input nil]))))
+
+;; ---------------------------------------------------------------------------
+;; Text Input View
+;; ---------------------------------------------------------------------------
+
+(defn- echo-transform
+  "Transform text according to echo mode."
+  [input text]
+  (case (:echo-mode input)
+    :normal text
+    :password (apply str (repeat (count text) (:echo-char input)))
+    :none ""))
+
+(defn text-input-view
+  "Render the text input to a string."
+  [input]
+  (let [{:keys [prompt placeholder value pos focused
+                prompt-style text-style placeholder-style cursor-style
+                echo-mode]} input
+        prompt-str (if prompt-style
+                     (style/render prompt-style prompt)
+                     prompt)]
+    (if (and (empty? value) placeholder (not (str/blank? placeholder)))
+      ;; Show placeholder
+      (let [placeholder-str (if focused
+                              ;; Show cursor at start when focused
+                              (str (style/render cursor-style
+                                                 (subs placeholder 0 1))
+                                   (style/render placeholder-style
+                                                 (subs placeholder 1)))
+                              (style/render placeholder-style placeholder))]
+        (str prompt-str placeholder-str))
+
+      ;; Show value with cursor
+      (let [text (apply str value)
+            transformed (echo-transform input text)
+            before (subs transformed 0 (min pos (count transformed)))
+            cursor-char (if (< pos (count transformed))
+                          (subs transformed pos (inc pos))
+                          " ")
+            after (if (< pos (count transformed))
+                    (subs transformed (inc pos))
+                    "")
+
+            before-str (if text-style
+                         (style/render text-style before)
+                         before)
+            cursor-str (if focused
+                         (style/render cursor-style cursor-char)
+                         cursor-char)
+            after-str (if text-style
+                        (style/render text-style after)
+                        after)]
+        (str prompt-str before-str cursor-str after-str)))))
+
+;; ---------------------------------------------------------------------------
+;; Text Input Init
+;; ---------------------------------------------------------------------------
+
+(defn text-input-init
+  "Initialize the text input, returns [input cmd].
+   Currently just returns the input with no command."
+  [input]
+  [input nil])
+(ns charm.components.list
+  "Scrollable list component with item selection.
+
+   Usage:
+     (def my-list (item-list [\"Apple\" \"Banana\" \"Cherry\"]))
+
+     ;; In update function:
+     (list-update my-list msg)
+
+     ;; In view function:
+     (list-view my-list)"
+  (:require [charm.style.core :as style]
+            [charm.message :as msg]
+            [clojure.string :as str]))
+
+;; ---------------------------------------------------------------------------
+;; Key Bindings
+;; ---------------------------------------------------------------------------
+
+(def ^:private default-keys
+  "Default key bindings for list navigation."
+  {:cursor-up     ["up" "k" "ctrl+p"]
+   :cursor-down   ["down" "j" "ctrl+n"]
+   :page-up       ["pgup" "ctrl+u"]
+   :page-down     ["pgdown" "ctrl+d"]
+   :go-to-start   ["home" "g"]
+   :go-to-end     ["end" "G"]})
+
+(defn- matches-binding?
+  "Check if a message matches any key in a binding."
+  [m binding]
+  (some #(msg/key-match? m %) binding))
+
+;; ---------------------------------------------------------------------------
+;; Item Protocol
+;; ---------------------------------------------------------------------------
+
+(defprotocol ListItem
+  "Protocol for items in a list."
+  (item-title [item] "Get the display title for the item.")
+  (item-description [item] "Get an optional description for the item."))
+
+;; Default implementations for common types
+(extend-protocol ListItem
+  String
+  (item-title [s] s)
+  (item-description [_] nil)
+
+  clojure.lang.IPersistentMap
+  (item-title [m] (or (:title m) (:name m) (str m)))
+  (item-description [m] (or (:description m) (:desc m))))
+
+;; ---------------------------------------------------------------------------
+;; List Creation
+;; ---------------------------------------------------------------------------
+
+(defn item-list
+  "Create a list component.
+
+   Items can be strings, maps with :title/:description, or any type
+   implementing the ListItem protocol.
+
+   Options:
+     :height           - Visible height in lines (0 = show all)
+     :width            - Width constraint (0 = unlimited)
+     :cursor           - Initial cursor position (default 0)
+     :title            - Optional list title
+     :show-title       - Show title (default true if title provided)
+     :cursor-style     - Style for selected item
+     :item-style       - Style for unselected items
+     :title-style      - Style for title
+     :cursor-prefix    - Prefix for selected item (default \"> \")
+     :item-prefix      - Prefix for unselected items (default \"  \")
+     :show-descriptions - Show item descriptions (default false)
+     :infinite-scroll  - Wrap around at ends (default false)
+     :id               - Unique ID"
+  [items & {:keys [height width cursor title show-title
+                   cursor-style item-style title-style
+                   cursor-prefix item-prefix
+                   show-descriptions infinite-scroll id]
+            :or {height 0
+                 width 0
+                 cursor 0
+                 show-title true
+                 cursor-prefix "> "
+                 item-prefix "  "
+                 show-descriptions false
+                 infinite-scroll false
+                 id (rand-int 1000000)}}]
+  {:type :list
+   :id id
+   :items (vec items)
+   :cursor (min cursor (max 0 (dec (count items))))
+   :offset 0  ; Scroll offset
+   :height height
+   :width width
+   :title title
+   :show-title (and show-title title)
+   :cursor-style (or cursor-style
+                     (style/style :fg :cyan :bold true))
+   :item-style item-style
+   :title-style (or title-style
+                    (style/style :bold true))
+   :cursor-prefix cursor-prefix
+   :item-prefix item-prefix
+   :show-descriptions show-descriptions
+   :infinite-scroll infinite-scroll
+   :keys default-keys})
+
+;; ---------------------------------------------------------------------------
+;; List Accessors
+;; ---------------------------------------------------------------------------
+
+(defn items
+  "Get all items in the list."
+  [lst]
+  (:items lst))
+
+(defn item-count
+  "Get the number of items."
+  [lst]
+  (count (:items lst)))
+
+(defn selected-index
+  "Get the currently selected index."
+  [lst]
+  (:cursor lst))
+
+(defn selected-item
+  "Get the currently selected item, or nil if list is empty."
+  [lst]
+  (get (:items lst) (:cursor lst)))
+
+(defn set-items
+  "Set the items, adjusting cursor if needed."
+  [lst new-items]
+  (let [new-items (vec new-items)
+        new-cursor (min (:cursor lst) (max 0 (dec (count new-items))))]
+    (-> lst
+        (assoc :items new-items)
+        (assoc :cursor new-cursor)
+        (assoc :offset 0))))
+
+(defn select
+  "Select an item by index."
+  [lst index]
+  (let [count (item-count lst)
+        new-cursor (if (zero? count)
+                     0
+                     (max 0 (min index (dec count))))]
+    (assoc lst :cursor new-cursor)))
+
+(defn set-height
+  "Set the visible height."
+  [lst height]
+  (assoc lst :height height))
+
+;; ---------------------------------------------------------------------------
+;; List Navigation
+;; ---------------------------------------------------------------------------
+
+(defn- visible-height
+  "Get the number of visible items."
+  [lst]
+  (let [h (:height lst)
+        total (item-count lst)]
+    (if (or (zero? h) (> total h))
+      (if (zero? h) total h)
+      total)))
+
+(defn- update-offset
+  "Update scroll offset to keep cursor visible."
+  [lst]
+  (let [{:keys [cursor offset height]} lst
+        visible (visible-height lst)]
+    (cond
+      ;; No scrolling needed
+      (zero? height)
+      lst
+
+      ;; Cursor above visible area
+      (< cursor offset)
+      (assoc lst :offset cursor)
+
+      ;; Cursor below visible area
+      (>= cursor (+ offset visible))
+      (assoc lst :offset (- cursor visible -1))
+
+      :else
+      lst)))
+
+(defn cursor-up
+  "Move cursor up."
+  [lst]
+  (let [{:keys [cursor infinite-scroll]} lst
+        count (item-count lst)]
+    (if (zero? count)
+      lst
+      (let [new-cursor (dec cursor)
+            new-cursor (if (neg? new-cursor)
+                         (if infinite-scroll (dec count) 0)
+                         new-cursor)]
+        (-> lst
+            (assoc :cursor new-cursor)
+            update-offset)))))
+
+(defn cursor-down
+  "Move cursor down."
+  [lst]
+  (let [{:keys [cursor infinite-scroll]} lst
+        count (item-count lst)]
+    (if (zero? count)
+      lst
+      (let [new-cursor (inc cursor)
+            new-cursor (if (>= new-cursor count)
+                         (if infinite-scroll 0 (dec count))
+                         new-cursor)]
+        (-> lst
+            (assoc :cursor new-cursor)
+            update-offset)))))
+
+(defn page-up
+  "Move cursor up by one page."
+  [lst]
+  (let [page-size (max 1 (visible-height lst))
+        new-cursor (max 0 (- (:cursor lst) page-size))]
+    (-> lst
+        (assoc :cursor new-cursor)
+        update-offset)))
+
+(defn page-down
+  "Move cursor down by one page."
+  [lst]
+  (let [page-size (max 1 (visible-height lst))
+        count (item-count lst)
+        new-cursor (min (dec count) (+ (:cursor lst) page-size))]
+    (-> lst
+        (assoc :cursor (max 0 new-cursor))
+        update-offset)))
+
+(defn go-to-start
+  "Move cursor to start."
+  [lst]
+  (-> lst
+      (assoc :cursor 0)
+      (assoc :offset 0)))
+
+(defn go-to-end
+  "Move cursor to end."
+  [lst]
+  (let [count (item-count lst)]
+    (-> lst
+        (assoc :cursor (max 0 (dec count)))
+        update-offset)))
+
+;; ---------------------------------------------------------------------------
+;; List Update
+;; ---------------------------------------------------------------------------
+
+(defn list-update
+  "Update list state based on a message.
+   Returns [new-list cmd] or [list nil] if message not handled."
+  [lst msg]
+  (let [keys (:keys lst)]
+    (cond
+      (matches-binding? msg (:cursor-up keys))
+      [(cursor-up lst) nil]
+
+      (matches-binding? msg (:cursor-down keys))
+      [(cursor-down lst) nil]
+
+      (matches-binding? msg (:page-up keys))
+      [(page-up lst) nil]
+
+      (matches-binding? msg (:page-down keys))
+      [(page-down lst) nil]
+
+      (matches-binding? msg (:go-to-start keys))
+      [(go-to-start lst) nil]
+
+      (matches-binding? msg (:go-to-end keys))
+      [(go-to-end lst) nil]
+
+      :else
+      [lst nil])))
+
+;; ---------------------------------------------------------------------------
+;; List View
+;; ---------------------------------------------------------------------------
+
+(defn- render-item
+  "Render a single list item."
+  [lst index item selected?]
+  (let [{:keys [cursor-style item-style cursor-prefix item-prefix
+                show-descriptions width]} lst
+        prefix (if selected? cursor-prefix item-prefix)
+        title (item-title item)
+        desc (when show-descriptions (item-description item))
+        styled-title (if selected?
+                       (style/render cursor-style title)
+                       (if item-style
+                         (style/render item-style title)
+                         title))
+        line (str prefix styled-title)]
+    (if desc
+      (str line "\n" (str/join "" (repeat (count prefix) " "))
+           (style/render (style/style :fg 240) desc))
+      line)))
+
+(defn list-view
+  "Render the list to a string."
+  [lst]
+  (let [{:keys [items cursor offset height title show-title title-style]} lst
+        visible-h (visible-height lst)
+        visible-items (if (zero? height)
+                        items
+                        (subvec items offset (min (count items) (+ offset visible-h))))
+        title-str (when show-title
+                    (str (if title-style
+                           (style/render title-style title)
+                           title)
+                         "\n"))
+        item-lines (map-indexed
+                    (fn [i item]
+                      (let [actual-index (+ offset i)
+                            selected? (= actual-index cursor)]
+                        (render-item lst actual-index item selected?)))
+                    visible-items)]
+    (str title-str (str/join "\n" item-lines))))
+
+;; ---------------------------------------------------------------------------
+;; List Init
+;; ---------------------------------------------------------------------------
+
+(defn list-init
+  "Initialize the list, returns [list cmd].
+   Currently just returns the list with no command."
+  [lst]
+  [lst nil])
+
+;; ---------------------------------------------------------------------------
+;; Convenience Functions
+;; ---------------------------------------------------------------------------
+
+(defn filter-items
+  "Filter items by a predicate function.
+   Returns a new list with only matching items."
+  [lst pred]
+  (let [filtered (filterv pred (:items lst))]
+    (set-items lst filtered)))
+
+(defn find-item
+  "Find the first item matching a predicate.
+   Returns the index or nil."
+  [lst pred]
+  (first (keep-indexed
+          (fn [i item]
+            (when (pred item) i))
+          (:items lst))))
+
+(defn select-first-match
+  "Select the first item matching a predicate."
+  [lst pred]
+  (if-let [idx (find-item lst pred)]
+    (select lst idx)
+    lst))
+(ns ^:no-doc charm.terminal
+  "JLine terminal wrapper for charm.clj"
+  (:import [org.jline.terminal Terminal TerminalBuilder Attributes]
+           [org.jline.utils InfoCmp$Capability]))
+
+(defn create-terminal
+  "Create a JLine terminal with system I/O and FFM as native interface."
+  []
+  (-> (TerminalBuilder/builder)
+      (.system true)
+      (.ffm true)
+      (.build)))
+
+(defn enter-raw-mode
+  "Put terminal in raw mode for character-by-character input.
+   Returns the previous Attributes for restoration."
+  ^Attributes [^Terminal terminal]
+  (.enterRawMode terminal))
+
+(defn get-attributes
+  "Get the terminal's current attributes.
+   Use this to save terminal state before modifications."
+  ^Attributes [^Terminal terminal]
+  (.getAttributes terminal))
+
+(defn set-attributes
+  "Set the terminal's attributes.
+   Use this to restore saved terminal state."
+  [^Terminal terminal ^Attributes attrs]
+  (.setAttributes terminal attrs))
+
+(defn get-size
+  "Get terminal dimensions as {:width cols :height rows}."
+  [^Terminal terminal]
+  (let [size (.getSize terminal)]
+    {:width (.getColumns size)
+     :height (.getRows size)}))
+
+(defn get-reader
+  "Get the terminal's non-blocking reader."
+  [^Terminal terminal]
+  (.reader terminal))
+
+(defn get-writer
+  "Get the terminal's print writer."
+  [^Terminal terminal]
+  (.writer terminal))
+
+(defn flush-output
+  "Flush the terminal output."
+  [^Terminal terminal]
+  (.flush terminal))
+
+(defn close
+  "Close the terminal and release resources."
+  [^Terminal terminal]
+  (.close terminal))
+
+(def ^"[Ljava.lang.Object;" empty-args (object-array 0))
+
+(defn hide-cursor
+  "Hide the terminal cursor."
+  [^Terminal terminal]
+  (.puts terminal InfoCmp$Capability/cursor_invisible empty-args)
+  (flush-output terminal))
+
+(defn show-cursor
+  "Show the terminal cursor."
+  [^Terminal terminal]
+  (.puts terminal InfoCmp$Capability/cursor_visible empty-args)
+  (flush-output terminal))
+
+(defn clear-screen
+  "Clear the terminal screen."
+  [^Terminal terminal]
+  (.puts terminal InfoCmp$Capability/clear_screen empty-args)
+  (flush-output terminal))
+
+(defn move-cursor
+  "Move cursor to position (0-indexed)."
+  [^Terminal terminal col row]
+  (.puts terminal InfoCmp$Capability/cursor_address (object-array [row col]))
+  (flush-output terminal))
+
+(defn cursor-up
+  "Move cursor up n lines."
+  [^Terminal terminal n]
+  (.puts terminal InfoCmp$Capability/parm_up_cursor (object-array [n]))
+  (flush-output terminal))
+
+(defn cursor-down
+  "Move cursor down n lines."
+  [^Terminal terminal n]
+  (.puts terminal InfoCmp$Capability/parm_down_cursor (object-array [n]))
+  (flush-output terminal))
+
+(defn cursor-home
+  "Move cursor to home position (0,0)."
+  [^Terminal terminal]
+  (.puts terminal InfoCmp$Capability/cursor_home empty-args)
+  (flush-output terminal))
+
+(defn clear-to-end-of-line
+  "Clear from cursor to end of line."
+  [^Terminal terminal]
+  (.puts terminal InfoCmp$Capability/clr_eol empty-args)
+  (flush-output terminal))
+
+(defn clear-to-end-of-screen
+  "Clear from cursor to end of screen."
+  [^Terminal terminal]
+  (.puts terminal InfoCmp$Capability/clr_eos empty-args)
+  (flush-output terminal))
+
+(defn enter-alt-screen
+  "Enter alternate screen buffer."
+  [^Terminal terminal]
+  (.puts terminal InfoCmp$Capability/enter_ca_mode empty-args)
+  (flush-output terminal))
+
+(defn exit-alt-screen
+  "Exit alternate screen buffer."
+  [^Terminal terminal]
+  (.puts terminal InfoCmp$Capability/exit_ca_mode empty-args)
+  (flush-output terminal))
+(ns ^:no-doc charm.render.screen
+  "ANSI control sequences for terminal features without JLine capability equivalents.
+
+   For cursor movement, screen clearing, and alt screen, use charm.terminal
+   which uses JLine's capability-based approach for better terminal compatibility."
+  (:require [charm.ansi.width :as w]
+            [clojure.string :as str]))
+
+;; ---------------------------------------------------------------------------
+;; Constants
+;; ---------------------------------------------------------------------------
+
+(def ^:const ESC "\u001b")
+(def ^:const CSI "\u001b[")
+
+;; ---------------------------------------------------------------------------
+;; Mouse Control (no JLine capability equivalent)
+;; ---------------------------------------------------------------------------
+
+(def enable-mouse-normal (str CSI "?1000h"))
+(def disable-mouse-normal (str CSI "?1000l"))
+(def enable-mouse-cell-motion (str CSI "?1002h"))
+(def disable-mouse-cell-motion (str CSI "?1002l"))
+(def enable-mouse-all-motion (str CSI "?1003h"))
+(def disable-mouse-all-motion (str CSI "?1003l"))
+(def enable-mouse-sgr (str CSI "?1006h"))
+(def disable-mouse-sgr (str CSI "?1006l"))
+
+;; ---------------------------------------------------------------------------
+;; Focus Reporting (no JLine capability equivalent)
+;; ---------------------------------------------------------------------------
+
+(def enable-focus-reporting (str CSI "?1004h"))
+(def disable-focus-reporting (str CSI "?1004l"))
+
+;; ---------------------------------------------------------------------------
+;; Bracketed Paste (no JLine capability equivalent)
+;; ---------------------------------------------------------------------------
+
+(def enable-bracketed-paste (str CSI "?2004h"))
+(def disable-bracketed-paste (str CSI "?2004l"))
+
+;; ---------------------------------------------------------------------------
+;; Window Title (OSC 2)
+;; ---------------------------------------------------------------------------
+
+(defn set-window-title [title]
+  (str ESC "]2;" title "\u0007"))
+
+;; ---------------------------------------------------------------------------
+;; Clipboard (OSC 52)
+;; ---------------------------------------------------------------------------
+
+(defn copy-to-clipboard [^String text]
+  (let [encoder (java.util.Base64/getEncoder)
+        bytes (.getBytes text "UTF-8")
+        encoded (.encodeToString encoder bytes)]
+    (str ESC "]52;c;" encoded "\u0007")))
+
+;; ---------------------------------------------------------------------------
+;; Content Utilities
+;; ---------------------------------------------------------------------------
+
+(defn content->lines
+  "Split content into lines, handling CRLF and LF."
+  [content]
+  (-> content
+      (str/replace "\r\n" "\n")
+      (str/split-lines)))
+
+(defn truncate-line
+  "Truncate a line to fit within terminal width."
+  [line width]
+  (if (or (<= width 0) (<= (w/string-width line) width))
+    line
+    (w/truncate line width :tail "")))
+(ns ^:no-doc charm.render.core
+  "Terminal renderer using JLine's Display for efficient diffing.
+
+   Provides a high-level rendering API that efficiently updates
+   the terminal by only redrawing changed content."
+  (:require [charm.render.screen :as scr]
+            [charm.terminal :as term])
+  (:import [org.jline.terminal Terminal]
+           [org.jline.utils Display AttributedString]))
+
+;; ---------------------------------------------------------------------------
+;; Renderer State
+;; ---------------------------------------------------------------------------
+
+(defn create-renderer
+  "Create a renderer for a terminal.
+
+   Options:
+     :fps         - Target frames per second (default: 60)
+     :alt-screen  - Use alternate screen buffer (default: false)
+     :hide-cursor - Hide cursor during rendering (default: true)"
+  [^Terminal terminal & {:keys [fps alt-screen hide-cursor]
+                         :or {fps 60 alt-screen false hide-cursor true}}]
+  (let [{:keys [width height]} (term/get-size terminal)
+        display (doto (Display. terminal false)
+                  (.resize height width))]
+    (atom {:terminal terminal
+           :display display
+           :fps fps
+           :alt-screen alt-screen
+           :in-alt-screen false
+           :hide-cursor hide-cursor
+           :width width
+           :height height
+           :running false})))
+
+;; ---------------------------------------------------------------------------
+;; Terminal Output
+;; ---------------------------------------------------------------------------
+
+(defn- write-terminal!
+  "Write directly to terminal."
+  [renderer ^String s]
+  (let [^Terminal terminal (:terminal @renderer)
+        ^java.io.PrintWriter writer (.writer terminal)]
+    (.print writer s)
+    (.flush writer)))
+
+;; ---------------------------------------------------------------------------
+;; Cursor Control
+;; ---------------------------------------------------------------------------
+
+(defn show-cursor!
+  "Show the terminal cursor."
+  [renderer]
+  (term/show-cursor (:terminal @renderer)))
+
+(defn hide-cursor!
+  "Hide the terminal cursor."
+  [renderer]
+  (term/hide-cursor (:terminal @renderer)))
+
+(defn move-cursor!
+  "Move cursor to position (0-indexed)."
+  [renderer col row]
+  (term/move-cursor (:terminal @renderer) col row))
+
+;; ---------------------------------------------------------------------------
+;; Screen Control
+;; ---------------------------------------------------------------------------
+
+(defn enter-alt-screen!
+  "Enter the alternate screen buffer."
+  [renderer]
+  (when-not (:in-alt-screen @renderer)
+    (let [terminal (:terminal @renderer)]
+      (term/enter-alt-screen terminal)
+      (swap! renderer assoc :in-alt-screen true)
+      (term/clear-screen terminal)
+      (term/cursor-home terminal))))
+
+(defn exit-alt-screen!
+  "Exit the alternate screen buffer."
+  [renderer]
+  (when (:in-alt-screen @renderer)
+    (term/exit-alt-screen (:terminal @renderer))
+    (swap! renderer assoc :in-alt-screen false)))
+
+(defn clear-screen!
+  "Clear the screen."
+  [renderer]
+  (let [terminal (:terminal @renderer)]
+    (term/clear-screen terminal)
+    (term/cursor-home terminal)))
+
+;; ---------------------------------------------------------------------------
+;; Mouse Control
+;; ---------------------------------------------------------------------------
+
+(defn enable-mouse!
+  "Enable mouse tracking.
+
+   Mode can be:
+     :normal     - Button events only
+     :cell       - Button and movement while pressed
+     :all        - All mouse events including motion"
+  [renderer mode]
+  (case mode
+    :normal (do
+              (write-terminal! renderer scr/enable-mouse-normal)
+              (write-terminal! renderer scr/enable-mouse-sgr))
+    :cell (do
+            (write-terminal! renderer scr/enable-mouse-cell-motion)
+            (write-terminal! renderer scr/enable-mouse-sgr))
+    :all (do
+           (write-terminal! renderer scr/enable-mouse-all-motion)
+           (write-terminal! renderer scr/enable-mouse-sgr))
+    nil))
+
+(defn disable-mouse!
+  "Disable mouse tracking."
+  [renderer]
+  (write-terminal! renderer scr/disable-mouse-sgr)
+  (write-terminal! renderer scr/disable-mouse-normal)
+  (write-terminal! renderer scr/disable-mouse-cell-motion)
+  (write-terminal! renderer scr/disable-mouse-all-motion))
+
+;; ---------------------------------------------------------------------------
+;; Focus Reporting
+;; ---------------------------------------------------------------------------
+
+(defn enable-focus-reporting!
+  "Enable focus in/out reporting."
+  [renderer]
+  (write-terminal! renderer scr/enable-focus-reporting))
+
+(defn disable-focus-reporting!
+  "Disable focus reporting."
+  [renderer]
+  (write-terminal! renderer scr/disable-focus-reporting))
+
+;; ---------------------------------------------------------------------------
+;; Bracketed Paste
+;; ---------------------------------------------------------------------------
+
+(defn enable-bracketed-paste!
+  "Enable bracketed paste mode."
+  [renderer]
+  (write-terminal! renderer scr/enable-bracketed-paste))
+
+(defn disable-bracketed-paste!
+  "Disable bracketed paste mode."
+  [renderer]
+  (write-terminal! renderer scr/disable-bracketed-paste))
+
+;; ---------------------------------------------------------------------------
+;; Window Title
+;; ---------------------------------------------------------------------------
+
+(defn set-window-title!
+  "Set the terminal window title."
+  [renderer title]
+  (write-terminal! renderer (scr/set-window-title title)))
+
+;; ---------------------------------------------------------------------------
+;; Clipboard
+;; ---------------------------------------------------------------------------
+
+(defn copy-to-clipboard!
+  "Copy text to system clipboard (if terminal supports OSC 52)."
+  [renderer text]
+  (write-terminal! renderer (scr/copy-to-clipboard text)))
+
+;; ---------------------------------------------------------------------------
+;; Rendering
+;; ---------------------------------------------------------------------------
+
+(defn render!
+  "Render content to the terminal using JLine's Display for efficient diffing.
+
+   Content can be a string (multi-line) which will be split
+   and rendered line by line."
+  [renderer content]
+  (let [{:keys [^Display display width height]} @renderer
+        content (if (empty? content) " " content)
+        lines (scr/content->lines content)
+        ;; Truncate to height (keep last lines if overflow)
+        lines (if (and (pos? height) (> (count lines) height))
+                (subvec (vec lines) (- (count lines) height))
+                lines)
+        ;; Truncate each line to width and convert to AttributedString
+        attributed (mapv (fn [line]
+                           (AttributedString/fromAnsi
+                            (scr/truncate-line line width)))
+                         lines)]
+    ;; Display.update handles all the diffing internally.
+    ;; Convert to ArrayList because JLine mutates the list internally
+    ;; (e.g. calling .remove) and Clojure vectors are immutable.
+    (.update display (java.util.ArrayList. attributed) -1)))
+
+(defn repaint!
+  "Force a full repaint on next render."
+  [renderer]
+  (let [^Display display (:display @renderer)]
+    (.clear display)))
+
+;; ---------------------------------------------------------------------------
+;; Size Updates
+;; ---------------------------------------------------------------------------
+
+(defn update-size!
+  "Update the renderer's size (call on window resize)."
+  [renderer width height]
+  (let [^Display display (:display @renderer)]
+    (.resize display height width)
+    (swap! renderer assoc :width width :height height)))
+
+(defn get-size
+  "Get the current terminal size [width height]."
+  [renderer]
+  [(:width @renderer) (:height @renderer)])
+
+;; ---------------------------------------------------------------------------
+;; Lifecycle
+;; ---------------------------------------------------------------------------
+
+(defn start!
+  "Start the renderer."
+  [renderer]
+  (let [{:keys [alt-screen hide-cursor]} @renderer]
+    (when hide-cursor
+      (hide-cursor! renderer))
+    (when alt-screen
+      (enter-alt-screen! renderer))
+    (swap! renderer assoc :running true)))
+
+(defn stop!
+  "Stop the renderer and restore terminal state."
+  [renderer]
+  (let [{:keys [in-alt-screen hide-cursor]} @renderer]
+    (when in-alt-screen
+      (exit-alt-screen! renderer))
+    (when hide-cursor
+      (show-cursor! renderer))
+    (disable-mouse! renderer)
+    (disable-focus-reporting! renderer)
+    (swap! renderer assoc :running false)))
+(ns ^:no-doc charm.input.keymap
+  "JLine KeyMap-based escape sequence handling.
+
+   Uses JLine's KeyMap for efficient O(1) escape sequence lookup
+   with terminal capability awareness."
+  (:import
+   [org.jline.keymap KeyMap]
+   [org.jline.terminal Terminal]
+   [org.jline.utils InfoCmp$Capability]))
+
+;; ---------------------------------------------------------------------------
+;; Key Event Definitions
+;; ---------------------------------------------------------------------------
+
+(def ^:private navigation-keys
+  "Navigation key definitions with their capabilities and fallback sequences."
+  [{:event {:type :up}
+    :cap InfoCmp$Capability/key_up
+    :seqs ["[A" "OA"]}
+   {:event {:type :down}
+    :cap InfoCmp$Capability/key_down
+    :seqs ["[B" "OB"]}
+   {:event {:type :right}
+    :cap InfoCmp$Capability/key_right
+    :seqs ["[C" "OC"]}
+   {:event {:type :left}
+    :cap InfoCmp$Capability/key_left
+    :seqs ["[D" "OD"]}
+   {:event {:type :home}
+    :cap InfoCmp$Capability/key_home
+    :seqs ["[H" "OH" "[1~" "[7~"]}
+   {:event {:type :end}
+    :cap InfoCmp$Capability/key_end
+    :seqs ["[F" "OF" "[4~" "[8~"]}
+   {:event {:type :insert}
+    :cap InfoCmp$Capability/key_ic
+    :seqs ["[2~"]}
+   {:event {:type :delete}
+    :cap InfoCmp$Capability/key_dc
+    :seqs ["[3~"]}
+   {:event {:type :page-up}
+    :cap InfoCmp$Capability/key_ppage
+    :seqs ["[5~"]}
+   {:event {:type :page-down}
+    :cap InfoCmp$Capability/key_npage
+    :seqs ["[6~"]}])
+
+(def ^:private function-keys
+  "Function key definitions."
+  [{:event {:type :f1}  :cap InfoCmp$Capability/key_f1  :seqs ["OP" "[11~"]}
+   {:event {:type :f2}  :cap InfoCmp$Capability/key_f2  :seqs ["OQ" "[12~"]}
+   {:event {:type :f3}  :cap InfoCmp$Capability/key_f3  :seqs ["OR" "[13~"]}
+   {:event {:type :f4}  :cap InfoCmp$Capability/key_f4  :seqs ["OS" "[14~"]}
+   {:event {:type :f5}  :cap InfoCmp$Capability/key_f5  :seqs ["[15~"]}
+   {:event {:type :f6}  :cap InfoCmp$Capability/key_f6  :seqs ["[17~"]}
+   {:event {:type :f7}  :cap InfoCmp$Capability/key_f7  :seqs ["[18~"]}
+   {:event {:type :f8}  :cap InfoCmp$Capability/key_f8  :seqs ["[19~"]}
+   {:event {:type :f9}  :cap InfoCmp$Capability/key_f9  :seqs ["[20~"]}
+   {:event {:type :f10} :cap InfoCmp$Capability/key_f10 :seqs ["[21~"]}
+   {:event {:type :f11} :cap InfoCmp$Capability/key_f11 :seqs ["[23~"]}
+   {:event {:type :f12} :cap InfoCmp$Capability/key_f12 :seqs ["[24~"]}])
+
+(def ^:private extended-function-keys
+  "Extended function keys (F13-F20)."
+  [{:event {:type :f13} :seqs ["[25~"]}
+   {:event {:type :f14} :seqs ["[26~"]}
+   {:event {:type :f15} :seqs ["[28~"]}
+   {:event {:type :f16} :seqs ["[29~"]}
+   {:event {:type :f17} :seqs ["[31~"]}
+   {:event {:type :f18} :seqs ["[32~"]}
+   {:event {:type :f19} :seqs ["[33~"]}
+   {:event {:type :f20} :seqs ["[34~"]}])
+
+(def ^:private special-keys
+  "Special key sequences (focus, paste)."
+  [{:event {:type :focus}       :seqs ["[I"]}
+   {:event {:type :blur}        :seqs ["[O"]}
+   {:event {:type :paste-start} :seqs ["[200~"]}
+   {:event {:type :paste-end}   :seqs ["[201~"]}])
+
+;; ---------------------------------------------------------------------------
+;; Modifier Sequence Generation
+;; ---------------------------------------------------------------------------
+
+(defn- modifier-code->modifiers
+  "Convert xterm modifier code to modifier map.
+   Code: 1=none, 2=shift, 3=alt, 4=shift+alt, 5=ctrl, 6=shift+ctrl, 7=alt+ctrl, 8=all"
+  [code]
+  (let [c (dec code)]
+    (cond-> {}
+      (pos? (bit-and c 1)) (assoc :shift true)
+      (pos? (bit-and c 2)) (assoc :alt true)
+      (pos? (bit-and c 4)) (assoc :ctrl true))))
+
+(defn- generate-modified-sequences
+  "Generate all modifier combinations for a base key.
+   Returns pairs of [sequence event-with-modifiers]."
+  [base-event base-seqs]
+  (let [key-type (:type base-event)]
+    (for [mod-code (range 2 9)  ; 2-8 = modifier codes
+          base-seq base-seqs
+          :let [modifiers (modifier-code->modifiers mod-code)
+                event (merge base-event modifiers)
+                ;; Generate modified sequence based on base sequence format
+                seq (cond
+                      ;; CSI 1;mod X format for arrow keys etc (e.g., "[A" -> "[1;2A")
+                      (re-matches #"\[([A-Z])" base-seq)
+                      (let [[_ final] (re-matches #"\[([A-Z])" base-seq)]
+                        (str "[1;" mod-code final))
+
+                      ;; SS3 format (e.g., "OP" -> "[1;2P")
+                      (re-matches #"O([A-Z])" base-seq)
+                      (let [[_ final] (re-matches #"O([A-Z])" base-seq)]
+                        (str "[1;" mod-code final))
+
+                      ;; CSI n~ format (e.g., "[15~" -> "[15;2~")
+                      (re-matches #"\[(\d+)~" base-seq)
+                      (let [[_ num] (re-matches #"\[(\d+)~" base-seq)]
+                        (str "[" num ";" mod-code "~"))
+
+                      :else nil)]
+          :when seq]
+      [seq event])))
+
+;; ---------------------------------------------------------------------------
+;; KeyMap Creation
+;; ---------------------------------------------------------------------------
+
+(defn- bind-key!
+  "Bind a sequence to an event in the keymap.
+   Sequence should be WITHOUT the ESC prefix (e.g., \"[A\" not \"\\e[A\")."
+  [^KeyMap keymap seq event]
+  (.bind keymap event seq))
+
+(defn- bind-from-capability!
+  "Bind a key from terminal capability, stripping ESC prefix.
+   Returns nil if terminal is nil or capability not found."
+  [^KeyMap keymap ^Terminal terminal ^InfoCmp$Capability cap event]
+  (when terminal
+    ;; JLine's getStringCapability returns the full sequence including ESC
+    ;; We need to strip the ESC since we read sequences after ESC
+    (when-let [seq-str (.getStringCapability terminal cap)]
+      (when (and (pos? (count seq-str))
+                 (= (int (first seq-str)) 27))
+        (bind-key! keymap (subs seq-str 1) event)))))
+
+(defn- bind-fallback-sequences!
+  "Bind fallback sequences for a key."
+  [^KeyMap keymap seqs event]
+  (doseq [seq seqs]
+    (bind-key! keymap seq event)))
+
+(defn- bind-key-definition!
+  "Bind a key definition (capability + fallbacks) to the keymap."
+  [^KeyMap keymap ^Terminal terminal {:keys [event cap seqs]}]
+  ;; First try terminal capability for terminal-aware sequence
+  (when cap
+    (bind-from-capability! keymap terminal cap event))
+  ;; Then bind fallback sequences
+  (when seqs
+    (bind-fallback-sequences! keymap seqs event)))
+
+(defn create-keymap
+  "Create a KeyMap for escape sequence lookup.
+
+   When terminal is provided, uses terminal capabilities for sequences,
+   falling back to standard sequences for terminals without capabilities."
+  ([]
+   (create-keymap nil))
+  ([^Terminal terminal]
+   (let [keymap (KeyMap.)]
+     ;; Set ambiguous timeout for sequences
+     (.setAmbiguousTimeout keymap 100)
+
+     ;; Bind navigation keys
+     (doseq [key-def navigation-keys]
+       (bind-key-definition! keymap terminal key-def))
+
+     ;; Bind function keys
+     (doseq [key-def function-keys]
+       (bind-key-definition! keymap terminal key-def))
+
+     ;; Bind extended function keys (no capabilities)
+     (doseq [key-def extended-function-keys]
+       (bind-fallback-sequences! keymap (:seqs key-def) (:event key-def)))
+
+     ;; Bind special keys
+     (doseq [key-def special-keys]
+       (bind-fallback-sequences! keymap (:seqs key-def) (:event key-def)))
+
+     ;; Generate and bind modified key sequences
+     (doseq [key-def (concat navigation-keys function-keys)]
+       (doseq [[seq event] (generate-modified-sequences (:event key-def) (:seqs key-def))]
+         (bind-key! keymap seq event)))
+
+     keymap)))
+
+;; ---------------------------------------------------------------------------
+;; Sequence Lookup
+;; ---------------------------------------------------------------------------
+
+(defn lookup
+  "Look up an escape sequence in the keymap.
+   Returns the key event map or nil if not found.
+
+   sequence should be WITHOUT the ESC prefix (e.g., \"[A\" not \"\\e[A\")."
+  [^KeyMap keymap ^String sequence]
+  (when-let [bound (.getBound keymap sequence)]
+    (when (map? bound)
+      bound)))
+
+(defn lookup-or-unknown
+  "Look up an escape sequence, returning unknown event if not found."
+  [^KeyMap keymap ^String sequence]
+  (or (lookup keymap sequence)
+      {:type :unknown :sequence sequence}))
+
+;; ---------------------------------------------------------------------------
+;; Default KeyMap (no terminal, uses standard sequences)
+;; ---------------------------------------------------------------------------
+
+(def default-keymap
+  "Default keymap using standard escape sequences."
+  (delay (create-keymap)))
+(ns ^:no-doc charm.input.mouse
+  "Mouse event parsing for terminal input.
+
+   Supports:
+   - X10 mouse encoding (CSI M followed by 3 bytes)
+   - SGR mouse encoding (CSI < params M/m)")
+
+;; ---------------------------------------------------------------------------
+;; Mouse Button Constants
+;; ---------------------------------------------------------------------------
+
+(def button-none -1)
+(def button-left 0)
+(def button-middle 1)
+(def button-right 2)
+(def button-release 3)
+(def button-wheel-up 4)
+(def button-wheel-down 5)
+(def button-wheel-left 6)
+(def button-wheel-right 7)
+(def button-back 8)
+(def button-forward 9)
+(def button-extra-10 10)
+(def button-extra-11 11)
+
+;; ---------------------------------------------------------------------------
+;; Mouse Action Types
+;; ---------------------------------------------------------------------------
+
+(def action-press :press)
+(def action-release :release)
+(def action-motion :motion)
+
+;; ---------------------------------------------------------------------------
+;; X10 Mouse Parsing (Traditional)
+;; ---------------------------------------------------------------------------
+
+(defn parse-x10-button
+  "Parse the button byte from X10 mouse encoding.
+   Returns {:button int :shift bool :alt bool :ctrl bool :motion bool}"
+  [b]
+  (let [;; Modifier flags
+        shift (pos? (bit-and b 0x04))
+        alt   (pos? (bit-and b 0x08))
+        ctrl  (pos? (bit-and b 0x10))
+        motion (pos? (bit-and b 0x20))
+        ;; Button bits (lower 2 bits + bit 6 for extended)
+        button-base (bit-and b 0x03)
+        extended (pos? (bit-and b 0x40))]
+    {:button (if extended
+               (+ 4 button-base)  ; Wheel/extended buttons
+               (if (= button-base 3)
+                 button-release
+                 button-base))
+     :shift shift
+     :alt alt
+     :ctrl ctrl
+     :motion motion}))
+
+(defn parse-x10-mouse
+  "Parse an X10 mouse sequence.
+   Input: 3 bytes after 'CSI M' (button, x+32, y+32)
+   Returns mouse event map or nil."
+  [b1 b2 b3]
+  (let [{:keys [button shift alt ctrl motion]} (parse-x10-button (- b1 32))
+        x (- b2 32)
+        y (- b3 32)
+        action (cond
+                 motion action-motion
+                 (= button button-release) action-release
+                 :else action-press)]
+    {:type :mouse
+     :x x
+     :y y
+     :button (if (= action action-release) button-none button)
+     :action action
+     :shift shift
+     :alt alt
+     :ctrl ctrl}))
+
+;; ---------------------------------------------------------------------------
+;; SGR Mouse Parsing (Extended)
+;; ---------------------------------------------------------------------------
+
+(def ^:private sgr-pattern
+  "Pattern for SGR mouse sequences: CSI < Pb ; Px ; Py M/m"
+  #"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+
+(defn parse-sgr-button
+  "Parse the button code from SGR mouse encoding."
+  [code]
+  (let [motion (pos? (bit-and code 32))
+        shift  (pos? (bit-and code 4))
+        alt    (pos? (bit-and code 8))
+        ctrl   (pos? (bit-and code 16))
+        button-code (bit-and code 0x43)]  ; bits 0-1 and 6
+    {:button (case button-code
+               0  button-left
+               1  button-middle
+               2  button-right
+               64 button-wheel-up
+               65 button-wheel-down
+               66 button-wheel-left
+               67 button-wheel-right
+               128 button-back
+               129 button-forward
+               130 button-extra-10
+               131 button-extra-11
+               button-none)
+     :shift shift
+     :alt alt
+     :ctrl ctrl
+     :motion motion}))
+
+(defn parse-sgr-mouse
+  "Parse an SGR mouse sequence string.
+   Input: full sequence including CSI
+   Returns mouse event map or nil."
+  [s]
+  (when-let [match (re-find sgr-pattern s)]
+    (let [[_ code-str x-str y-str final] match
+          code (parse-long code-str)
+          {:keys [button shift alt ctrl motion]} (parse-sgr-button code)
+          x (parse-long x-str)
+          y (parse-long y-str)
+          released (= final "m")
+          action (cond
+                   motion action-motion
+                   released action-release
+                   :else action-press)]
+      {:type :mouse
+       :x x
+       :y y
+       :button (if released button-none button)
+       :action action
+       :shift shift
+       :alt alt
+       :ctrl ctrl})))
+
+;; ---------------------------------------------------------------------------
+;; Mouse Event Utilities
+;; ---------------------------------------------------------------------------
+
+(defn mouse-event?
+  "Check if an event is a mouse event."
+  [event]
+  (= (:type event) :mouse))
+
+(defn click?
+  "Check if a mouse event is a click (press action)."
+  [event]
+  (and (mouse-event? event)
+       (= (:action event) action-press)))
+
+(defn release?
+  "Check if a mouse event is a release."
+  [event]
+  (and (mouse-event? event)
+       (= (:action event) action-release)))
+
+(defn motion?
+  "Check if a mouse event is motion."
+  [event]
+  (and (mouse-event? event)
+       (= (:action event) action-motion)))
+
+(defn wheel?
+  "Check if a mouse event is a wheel event."
+  [event]
+  (and (mouse-event? event)
+       (contains? #{button-wheel-up button-wheel-down
+                    button-wheel-left button-wheel-right}
+                  (:button event))))
+
+(defn left-click?
+  "Check if a mouse event is a left click."
+  [event]
+  (and (click? event) (= (:button event) button-left)))
+
+(defn right-click?
+  "Check if a mouse event is a right click."
+  [event]
+  (and (click? event) (= (:button event) button-right)))
+
+(defn middle-click?
+  "Check if a mouse event is a middle click."
+  [event]
+  (and (click? event) (= (:button event) button-middle)))
+
+(defn wheel-up?
+  "Check if a mouse event is a wheel up."
+  [event]
+  (and (wheel? event) (= (:button event) button-wheel-up)))
+
+(defn wheel-down?
+  "Check if a mouse event is a wheel down."
+  [event]
+  (and (wheel? event) (= (:button event) button-wheel-down)))
+(ns ^:no-doc charm.input.keys
+  "Key sequence definitions and parsing.
+
+   Maps terminal escape sequences to key types and provides
+   utilities for key identification.
+
+   For escape sequence lookup, see charm.input.keymap which uses
+   JLine's KeyMap for efficient terminal-aware sequence matching."
+  (:require
+   [charm.input.keymap :as km]
+   [clojure.string :as str]))
+
+;; ---------------------------------------------------------------------------
+;; Key Types
+;; ---------------------------------------------------------------------------
+
+(def key-types
+  "All recognized key types."
+  #{:unknown :runes
+    ;; Control keys
+    :null :enter :tab :backspace :escape :space
+    ;; Navigation
+    :up :down :left :right
+    :home :end :page-up :page-down
+    :insert :delete
+    ;; Function keys
+    :f1 :f2 :f3 :f4 :f5 :f6 :f7 :f8 :f9 :f10 :f11 :f12
+    :f13 :f14 :f15 :f16 :f17 :f18 :f19 :f20})
+
+;; ---------------------------------------------------------------------------
+;; Control Character Mappings (Single bytes)
+;; ---------------------------------------------------------------------------
+
+(def ctrl-char->key
+  "Maps control characters (0-31) to key types."
+  {0   {:type :null}
+   1   {:type :runes :runes "a" :ctrl true}   ; Ctrl+A
+   2   {:type :runes :runes "b" :ctrl true}   ; Ctrl+B
+   3   {:type :runes :runes "c" :ctrl true}   ; Ctrl+C
+   4   {:type :runes :runes "d" :ctrl true}   ; Ctrl+D
+   5   {:type :runes :runes "e" :ctrl true}   ; Ctrl+E
+   6   {:type :runes :runes "f" :ctrl true}   ; Ctrl+F
+   7   {:type :runes :runes "g" :ctrl true}   ; Ctrl+G (BEL)
+   8   {:type :backspace}                     ; Ctrl+H / Backspace
+   9   {:type :tab}                           ; Ctrl+I / Tab
+   10  {:type :enter}                         ; Ctrl+J / Line Feed
+   11  {:type :runes :runes "k" :ctrl true}   ; Ctrl+K
+   12  {:type :runes :runes "l" :ctrl true}   ; Ctrl+L
+   13  {:type :enter}                         ; Ctrl+M / Carriage Return
+   14  {:type :runes :runes "n" :ctrl true}   ; Ctrl+N
+   15  {:type :runes :runes "o" :ctrl true}   ; Ctrl+O
+   16  {:type :runes :runes "p" :ctrl true}   ; Ctrl+P
+   17  {:type :runes :runes "q" :ctrl true}   ; Ctrl+Q
+   18  {:type :runes :runes "r" :ctrl true}   ; Ctrl+R
+   19  {:type :runes :runes "s" :ctrl true}   ; Ctrl+S
+   20  {:type :runes :runes "t" :ctrl true}   ; Ctrl+T
+   21  {:type :runes :runes "u" :ctrl true}   ; Ctrl+U
+   22  {:type :runes :runes "v" :ctrl true}   ; Ctrl+V
+   23  {:type :runes :runes "w" :ctrl true}   ; Ctrl+W
+   24  {:type :runes :runes "x" :ctrl true}   ; Ctrl+X
+   25  {:type :runes :runes "y" :ctrl true}   ; Ctrl+Y
+   26  {:type :runes :runes "z" :ctrl true}   ; Ctrl+Z
+   27  {:type :escape}                        ; ESC
+   28  {:type :runes :runes "\\" :ctrl true}  ; Ctrl+\
+   29  {:type :runes :runes "]" :ctrl true}   ; Ctrl+]
+   30  {:type :runes :runes "^" :ctrl true}   ; Ctrl+^
+   31  {:type :runes :runes "_" :ctrl true}   ; Ctrl+_
+   32  {:type :space}                         ; Space
+   127 {:type :backspace}})                   ; DEL / Backspace
+
+;; ---------------------------------------------------------------------------
+;; Escape Sequence Lookup (via KeyMap)
+;; ---------------------------------------------------------------------------
+
+;; Escape sequences are now handled by charm.input.keymap using JLine's KeyMap
+;; for efficient O(1) lookup with terminal capability awareness.
+
+;; ---------------------------------------------------------------------------
+;; Parsing Functions
+;; ---------------------------------------------------------------------------
+
+(defn parse-ctrl-char
+  "Parse a control character (byte 0-31 or 127) into a key map."
+  [byte-val]
+  (get ctrl-char->key byte-val {:type :unknown :code byte-val}))
+
+(defn parse-escape-sequence
+  "Parse an escape sequence (without ESC prefix) into a key map.
+   Uses JLine KeyMap for efficient lookup."
+  ([seq-str]
+   (parse-escape-sequence @km/default-keymap seq-str))
+  ([keymap seq-str]
+   (km/lookup-or-unknown keymap seq-str)))
+
+(defn ctrl-char?
+  "Check if a byte value is a control character."
+  [byte-val]
+  (or (<= 0 byte-val 31) (= byte-val 127)))
+
+(defn escape-prefix?
+  "Check if a string starts with a known escape sequence prefix."
+  [s]
+  (or (str/starts-with? s "[")
+      (str/starts-with? s "O")))
+
+;; ---------------------------------------------------------------------------
+;; Key Construction
+;; ---------------------------------------------------------------------------
+
+(defn make-key
+  "Create a key event map.
+
+   Options:
+     :type  - Key type keyword (required)
+     :runes - Character(s) for :runes type
+     :ctrl  - Ctrl modifier pressed
+     :alt   - Alt modifier pressed
+     :shift - Shift modifier pressed"
+  [{:keys [type runes ctrl alt shift] :or {ctrl false alt false shift false}}]
+  (cond-> {:type type}
+    runes (assoc :runes runes)
+    ctrl  (assoc :ctrl true)
+    alt   (assoc :alt true)
+    shift (assoc :shift true)))
+
+(defn key-matches?
+  "Check if a key event matches a pattern.
+   Pattern can be:
+   - A string like \"ctrl+c\", \"alt+x\", \"enter\"
+   - A key type keyword like :enter, :up
+   - A map like {:type :runes :runes \"c\" :ctrl true}"
+  [key pattern]
+  (cond
+    (keyword? pattern)
+    (= (:type key) pattern)
+
+    (map? pattern)
+    (every? (fn [[k v]] (= (get key k) v)) pattern)
+
+    (string? pattern)
+    (let [parts (str/split (str/lower-case pattern) #"\+")
+          mods (set (butlast parts))
+          key-part (last parts)]
+      (and (if (contains? mods "ctrl") (:ctrl key) (not (:ctrl key)))
+           (if (contains? mods "alt") (:alt key) (not (:alt key)))
+           (if (contains? mods "shift") (:shift key) (not (:shift key)))
+           (or (= key-part (name (:type key)))
+               (= key-part (:runes key)))))
+
+    :else false))
+(ns ^:no-doc charm.input.handler
+  "Terminal input handling.
+
+   Reads raw terminal input and converts it to structured
+   key and mouse events."
+  (:require
+   [charm.input.keymap :as km]
+   [charm.input.keys :as keys]
+   [charm.input.mouse :as mouse]
+   [clojure.string :as str])
+  (:import
+   [java.io IOException]
+   [org.jline.keymap KeyMap]
+   [org.jline.terminal Terminal]
+   [org.jline.utils NonBlockingReader]))
+
+;; ---------------------------------------------------------------------------
+;; Input Reading
+;; ---------------------------------------------------------------------------
+
+(defn- read-char
+  "Read a single character from the terminal with timeout.
+   Returns the character code or -1 if timeout/EOF/closed."
+  [^NonBlockingReader reader ^long timeout-ms]
+  (try
+    (.read reader timeout-ms)
+    (catch IOException _ -1)))
+
+(defn- read-char-blocking
+  "Read a single character from the terminal, blocking."
+  [^NonBlockingReader reader]
+  (.read reader))
+
+(defn- read-available
+  "Read all available characters up to a limit.
+   Returns a vector of character codes."
+  [^NonBlockingReader reader max-chars timeout-ms]
+  (loop [chars []
+         remaining max-chars]
+    (if (zero? remaining)
+      chars
+      (let [c (read-char reader timeout-ms)]
+        (if (neg? c)
+          chars
+          (recur (conj chars c) (dec remaining)))))))
+
+;; ---------------------------------------------------------------------------
+;; Escape Sequence Parsing
+;; ---------------------------------------------------------------------------
+
+(def ^:private ESC 27)
+(def ^:private CSI-BRACKET (int \[))
+(def ^:private SS3-O (int \O))
+
+(defn- csi-final-byte?
+  "Check if a byte is a CSI final byte (0x40-0x7E)."
+  [b]
+  (<= 0x40 b 0x7E))
+
+(defn- read-csi-sequence
+  "Read a CSI sequence after ESC [.
+   Returns the sequence string (without ESC)."
+  [^NonBlockingReader reader timeout-ms]
+  (loop [chars [(int \[)]]
+    (let [c (read-char reader timeout-ms)]
+      (cond
+        (neg? c)
+        ;; Timeout - return what we have
+        (apply str (map char chars))
+
+        (csi-final-byte? c)
+        ;; Final byte - sequence complete
+        (apply str (map char (conj chars c)))
+
+        :else
+        ;; Parameter or intermediate byte
+        (recur (conj chars c))))))
+
+(defn- read-ss3-sequence
+  "Read an SS3 sequence after ESC O.
+   Returns the sequence string (without ESC)."
+  [^NonBlockingReader reader timeout-ms]
+  (let [c (read-char reader timeout-ms)]
+    (if (neg? c)
+      "O"
+      (str "O" (char c)))))
+
+(defn- read-escape-sequence
+  "Read an escape sequence after ESC.
+   Returns the full sequence string (without ESC) or nil if just ESC."
+  [^NonBlockingReader reader timeout-ms]
+  (let [c (read-char reader timeout-ms)]
+    (cond
+      (neg? c)
+      nil  ; Just ESC
+
+      (= c CSI-BRACKET)
+      (read-csi-sequence reader timeout-ms)
+
+      (= c SS3-O)
+      (read-ss3-sequence reader timeout-ms)
+
+      :else
+      ;; Alt+key or unknown
+      (str (char c)))))
+
+;; ---------------------------------------------------------------------------
+;; Mouse Sequence Detection
+;; ---------------------------------------------------------------------------
+
+(defn- x10-mouse-sequence?
+  "Check if a CSI sequence is an X10 mouse sequence (CSI M)."
+  [seq-str]
+  (and (str/starts-with? seq-str "[M")
+       (= (count seq-str) 5)))  ; [M + 3 bytes
+
+(defn- sgr-mouse-sequence?
+  "Check if a CSI sequence is an SGR mouse sequence (CSI <)."
+  [seq-str]
+  (str/starts-with? seq-str "[<"))
+
+(defn- parse-mouse-sequence
+  "Parse a mouse sequence, returns mouse event or nil."
+  [^String seq-str]
+  (cond
+    (x10-mouse-sequence? seq-str)
+    (mouse/parse-x10-mouse
+     (int (.charAt seq-str 2))
+     (int (.charAt seq-str 3))
+     (int (.charAt seq-str 4)))
+
+    (sgr-mouse-sequence? seq-str)
+    (mouse/parse-sgr-mouse (str "\u001b" seq-str))
+
+    :else nil))
+
+;; ---------------------------------------------------------------------------
+;; Input Event Parsing
+;; ---------------------------------------------------------------------------
+
+(defn parse-input
+  "Parse a raw input byte into an event.
+   For escape sequences, pass the sequence after ESC.
+   Optionally accepts a KeyMap for terminal-aware sequence lookup."
+  ([byte-val]
+   (if (keys/ctrl-char? byte-val)
+     (keys/parse-ctrl-char byte-val)
+     {:type :runes :runes (str (char byte-val))}))
+
+  ([byte-val escape-seq]
+   (parse-input byte-val escape-seq nil))
+
+  ([byte-val escape-seq ^KeyMap keymap]
+   (if (nil? escape-seq)
+     {:type :escape}  ; Just ESC
+     (if-let [mouse (parse-mouse-sequence escape-seq)]
+       mouse
+       (if (= (count escape-seq) 1)
+         ;; Alt+key
+         {:type :runes :runes escape-seq :alt true}
+         ;; Escape sequence - use keymap if provided
+         (if keymap
+           (keys/parse-escape-sequence keymap escape-seq)
+           (keys/parse-escape-sequence escape-seq)))))))
+
+;; ---------------------------------------------------------------------------
+;; High-Level Input Reading
+;; ---------------------------------------------------------------------------
+
+(defn read-event
+  "Read a single input event from the terminal.
+   Returns an event map with :type and other keys, or nil on timeout.
+
+   Options:
+     :timeout-ms - Timeout for reading (default 50)
+     :keymap     - KeyMap for escape sequence lookup (optional, creates terminal-aware one if nil)"
+  [^Terminal terminal & {:keys [timeout-ms keymap] :or {timeout-ms 50}}]
+  (let [reader (.reader terminal)
+        c (read-char reader timeout-ms)]
+    (cond
+      (neg? c)
+      nil  ; Timeout or EOF
+
+      (= c ESC)
+      (parse-input c (read-escape-sequence reader timeout-ms) keymap)
+
+      :else
+      (parse-input c))))
+
+(defn read-events
+  "Create a lazy sequence of input events from the terminal.
+   Blocks waiting for each event.
+
+   Options:
+     :timeout-ms - Timeout for reading (default 50)
+     :keymap     - KeyMap for escape sequence lookup (optional)"
+  [^Terminal terminal & opts]
+  (lazy-seq
+   (when-let [event (apply read-event terminal opts)]
+     (cons event (apply read-events terminal opts)))))
+
+;; ---------------------------------------------------------------------------
+;; Input Handler State
+;; ---------------------------------------------------------------------------
+
+(defn create-handler
+  "Create an input handler for a terminal.
+
+   Returns a map with:
+     :terminal   - The terminal
+     :keymap     - Terminal-aware KeyMap for escape sequences
+     :read-event - Function to read next event
+     :stop       - Function to stop the handler"
+  [^Terminal terminal]
+  (let [running (atom true)
+        keymap (km/create-keymap terminal)]
+    {:terminal terminal
+     :keymap keymap
+     :running running
+     :read-event (fn []
+                   (when @running
+                     (read-event terminal :keymap keymap)))
+     :stop (fn []
+             (reset! running false))}))
+(ns charm.program
+  "The Elm Architecture event loop for TUI applications.
+
+   A program consists of:
+   - init: Initial state and optional startup command
+   - update: (state, msg) -> [new-state, cmd]
+   - view: state -> string
+
+   Commands are functions that produce messages asynchronously."
+  (:require
+   [charm.input.handler :as input]
+   [charm.input.keymap :as km]
+   [charm.message :as msg]
+   [charm.render.core :as render]
+   [charm.terminal :as term]
+   [clojure.core.async :as a :refer [>! chan close! go]])
+  (:import
+   [org.jline.terminal Terminal Attributes]
+   [org.jline.utils Signals]))
+
+;; ---------------------------------------------------------------------------
+;; Command Helpers
+;; ---------------------------------------------------------------------------
+
+(defn cmd
+  "Create a command from a function that returns a message.
+   The function will be called asynchronously."
+  [f]
+  {:type :cmd :fn f})
+
+(defn batch
+  "Combine multiple commands into one."
+  [& cmds]
+  {:type :batch :cmds (remove nil? cmds)})
+
+(defn sequence-cmds
+  "Run commands in sequence (each waits for previous to complete)."
+  [& cmds]
+  {:type :sequence :cmds (remove nil? cmds)})
+
+(def quit-cmd
+  "Command that sends a quit message."
+  (cmd #(msg/quit)))
+
+;; ---------------------------------------------------------------------------
+;; Built-in Messages
+;; ---------------------------------------------------------------------------
+
+(defn window-size-msg
+  "Create a window size message."
+  [width height]
+  (msg/window-size width height))
+
+;; ---------------------------------------------------------------------------
+;; Program Options
+;; ---------------------------------------------------------------------------
+
+(defn- default-opts
+  "Default program options."
+  []
+  {:alt-screen false
+   :mouse nil  ; nil, :normal, :cell, or :all
+   :focus-reporting false
+   :fps 60
+   :hide-cursor true})
+
+;; ---------------------------------------------------------------------------
+;; Event Loop
+;; ---------------------------------------------------------------------------
+
+(defn- execute-cmd!
+  "Execute a command and send the resulting message to the channel."
+  [cmd msg-chan]
+  (when cmd
+    (case (:type cmd)
+      :cmd
+      (go
+        (try
+          (when-let [result ((:fn cmd))]
+            (>! msg-chan result))
+          (catch Exception e
+            (>! msg-chan (msg/error e)))))
+
+      :batch
+      (doseq [c (:cmds cmd)]
+        (execute-cmd! c msg-chan))
+
+      :sequence
+      (go
+        (doseq [c (:cmds cmd)]
+          (try
+            (when-let [result ((:fn c))]
+              (>! msg-chan result))
+            (catch Exception e
+              (>! msg-chan (msg/error e))))))
+
+      nil)))
+
+(defn- start-input-loop!
+  "Start reading terminal input and sending to message channel.
+   Returns the thread so it can be interrupted on shutdown."
+  [^Terminal terminal msg-chan running?]
+  (let [;; Create terminal-aware keymap for escape sequence lookup
+        keymap (km/create-keymap terminal)
+        thread (Thread.
+                (fn []
+                  (while @running?
+                    (try
+                      (when-let [event (input/read-event terminal
+                                                         :timeout-ms 100
+                                                         :keymap keymap)]
+                        ;; Convert input event to message
+                        (let [m (cond
+                                  (= :mouse (:type event))
+                                  (let [raw-button (:button event)
+                                        wheel (case (int raw-button)
+                                                4 :wheel-up   5 :wheel-down
+                                                6 :wheel-left 7 :wheel-right
+                                                nil)]
+                                    (msg/mouse (if wheel wheel (:action event))
+                                               (if wheel
+                                                 :none
+                                                 (case (int raw-button)
+                                                   0 :left 1 :middle 2 :right
+                                                   :none))
+                                               (:x event) (:y event)
+                                               :ctrl (:ctrl event)
+                                               :alt (:alt event)
+                                               :shift (:shift event)))
+
+                                  (= :focus (:type event))
+                                  (msg/focus)
+
+                                  (= :blur (:type event))
+                                  (msg/blur)
+
+                                  :else
+                                  ;; For :runes type, use the runes as key; otherwise use type
+                                  (let [key (if (= :runes (:type event))
+                                              (:runes event)
+                                              (:type event))]
+                                    (msg/key-press key
+                                                   :ctrl (:ctrl event)
+                                                   :alt (:alt event)
+                                                   :shift (:shift event))))]
+                          (when m
+                            (a/put! msg-chan m))))
+                      (catch InterruptedException _
+                        (reset! running? false))
+                      (catch Exception _
+                        ;; Ignore read errors during shutdown
+                        nil)))))]
+    (.setDaemon thread true)
+    (.start thread)
+    thread))
+
+(defn- check-window-size!
+  "Check terminal size and send resize message if changed."
+  [^Terminal terminal msg-chan last-size]
+  (let [{:keys [width height]} (term/get-size terminal)]
+    (when (or (not= width (:width @last-size))
+              (not= height (:height @last-size)))
+      (reset! last-size {:width width :height height})
+      (a/put! msg-chan (window-size-msg width height)))))
+
+;; ---------------------------------------------------------------------------
+;; Main Program
+;; ---------------------------------------------------------------------------
+
+(defn run
+  "Run a TUI program.
+
+   Options:
+     :init          - (fn [] [initial-state cmd]) or initial state value
+     :update        - (fn [state msg] [new-state cmd])
+     :view          - (fn [state] string)
+     :alt-screen    - Use alternate screen buffer (default: false)
+     :mouse         - Mouse mode: nil, :normal, :cell, or :all (default: nil)
+     :focus-reporting - Report focus in/out (default: false)
+     :fps           - Frames per second (default: 60)
+     :hide-cursor   - Hide cursor (default: true)
+     :running?      - Atom to control the event loop externally (default: internal atom)
+
+   The init function should return [initial-state cmd] or just initial-state.
+   The update function receives (state msg) and returns [new-state cmd].
+   Commands are optional and can be nil."
+  [{:keys [init update view running?] :as opts}]
+  (let [opts (merge (default-opts) opts)
+        {:keys [alt-screen mouse focus-reporting fps hide-cursor]} opts
+
+        ;; Create terminal and save original attributes for restoration
+        terminal (term/create-terminal)
+        ^Attributes original-attrs (term/enter-raw-mode terminal)
+
+        ;; Create renderer
+        renderer (render/create-renderer terminal
+                                         :fps fps
+                                         :alt-screen alt-screen
+                                         :hide-cursor hide-cursor)
+
+        ;; Message channel
+        msg-chan (chan 256)
+
+        ;; State - use externally provided atom if given
+        running? (or running? (atom true))
+        last-size (atom {:width 0 :height 0})
+
+        ;; Initialize state
+        init-result (if (fn? init) (init) [init nil])
+        [initial-state init-cmd] (if (vector? init-result)
+                                   init-result
+                                   [init-result nil])
+        state (atom initial-state)]
+
+    (try
+      ;; Setup renderer
+      (render/start! renderer)
+
+      ;; Setup mouse
+      (when mouse
+        (render/enable-mouse! renderer mouse))
+
+      ;; Setup focus reporting
+      (when focus-reporting
+        (render/enable-focus-reporting! renderer))
+
+      ;; Handle window resize signal
+      (Signals/register "WINCH"
+                        (reify Runnable
+                          (run [_]
+                            (check-window-size! terminal msg-chan last-size))))
+
+      (Signals/register "INT"
+                        (reify Runnable
+                          (run [_]
+                            (a/put! msg-chan (msg/key-press "c" :ctrl true)))))
+
+      ;; Check initial window size
+      (check-window-size! terminal msg-chan last-size)
+
+      ;; Start input loop (returns thread)
+      (let [^Thread input-thread (start-input-loop! terminal msg-chan running?)]
+
+        ;; Execute init command
+        (execute-cmd! init-cmd msg-chan)
+
+        ;; Render initial view
+        (render/render! renderer (view @state))
+
+        ;; Main event loop
+        (loop []
+          (when @running?
+            (when-let [_ (a/<!! (a/timeout 10))]
+              ;; Timeout - just continue
+              nil)
+
+            (when-let [m (a/poll! msg-chan)]
+              (cond
+                ;; Quit message
+                (msg/quit? m)
+                (reset! running? false)
+
+                ;; Error message
+                (= :error (:type m))
+                (do
+                  (reset! running? false)
+                  (throw (:error m)))
+
+                ;; Window size
+                (= :window-size (:type m))
+                (do
+                  (render/update-size! renderer (:width m) (:height m))
+                  (let [[new-state cmd] (update @state m)]
+                    (reset! state new-state)
+                    (execute-cmd! cmd msg-chan)
+                    (render/render! renderer (view new-state))))
+
+                ;; Regular message
+                :else
+                (let [[new-state cmd] (update @state m)]
+                  (reset! state new-state)
+                  (execute-cmd! cmd msg-chan)
+                  (render/render! renderer (view new-state)))))
+
+            (when @running?
+              (recur))))
+
+        ;; Interrupt input thread
+        (.interrupt input-thread))
+
+      ;; Return final state
+      @state
+
+      (finally
+        ;; Cleanup
+        (reset! running? false)
+        (close! msg-chan)
+
+        ;; Disable mouse
+        (render/disable-mouse! renderer)
+
+        ;; Disable focus reporting
+        (when focus-reporting
+          (render/disable-focus-reporting! renderer))
+
+        ;; Stop renderer
+        (render/stop! renderer)
+
+        ;; Restore terminal attributes before closing
+        (term/set-attributes terminal original-attrs)
+
+        ;; Close terminal
+        (term/close terminal)))))
+
+;; ---------------------------------------------------------------------------
+;; Async Run
+;; ---------------------------------------------------------------------------
+
+(defn run-async
+  "Run a TUI program in the background. Returns a handle:
+     :quit!  - (fn [] ...) stop the program
+     :result - promise, deref to get the final state
+
+   Accepts the same options as `run`."
+  [opts]
+  (let [running? (atom true)
+        result (promise)
+        thread (doto (Thread.
+                      (fn []
+                        (deliver result (run (assoc opts :running? running?)))))
+                 (.setDaemon true)
+                 (.start))]
+    {:quit! (fn [] (reset! running? false))
+     :result result}))
 (ns compositor.tmux
   "tmux driver on a dedicated socket (`tmux -L compositor` by default). tmux is
    the pty host and the supervisor: window 0 = daemon, window 1 = dev server,
@@ -170,6 +3781,302 @@
   "The jj context (see jj.clj) for a project: {:repo :trunk}."
   [repo cfg]
   {:repo repo :trunk (:trunk cfg)})
+(ns compositor.client
+  "Client-side transport to the daemon, shared by the CLI (main.clj) and the
+   status pane (tui.clj): one EDN request per line over localhost TCP, with
+   start-the-daemon-and-retry when it's down (plan §2). Reconcile-on-boot
+   (review F10) is what makes the auto-start safe at any moment."
+  (:require [compositor.config :as config]
+            [compositor.tmux :as tmux]
+            [babashka.fs :as fs]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str])
+  (:import [java.net Socket]))
+
+(defn- sh-quote [s] (str "'" (str/replace s "'" "'\\''") "'"))
+
+(defn- invoke-prefix
+  "A shell prefix that re-runs *this* comp, resolved from how this process was
+   invoked: `comp` on PATH (bbin/Homebrew) beats the uberscript we're running
+   from, beats `bb --config <bb.edn>` (a source checkout)."
+  []
+  (or (when (fs/which "comp") "comp")
+      (when-let [f (System/getProperty "babashka.file")]
+        (sh-quote (str (fs/canonicalize f))))
+      (when-let [c (System/getProperty "babashka.config")]
+        (str "bb --config " (sh-quote (str (fs/canonicalize c))) " comp"))
+      "comp"))
+
+(defn daemon-cmd
+  "The shell command tmux window 0 runs (explicit :daemon-cmd config wins)."
+  [cfg]
+  (or (:daemon-cmd cfg) (str (invoke-prefix) " _daemon")))
+
+(defn ui-cmd
+  "The shell command the status-pane window runs (:ui-cmd config wins)."
+  [cfg]
+  (or (:ui-cmd cfg) (str (invoke-prefix) " ui")))
+
+(defn- connect [state req]
+  (let [pf (config/port-file state)]
+    (when-not (fs/exists? pf)
+      (throw (ex-info "Daemon not running (no daemon.port)." {})))
+    (let [port (parse-long (str/trim (slurp pf)))]
+      (with-open [sock (Socket. "127.0.0.1" (int port))]
+        (let [out (io/writer sock) in (io/reader sock)]
+          (.write out (pr-str req)) (.write out "\n") (.flush out)
+          (edn/read-string (.readLine in)))))))
+
+(defn ensure-daemon!
+  "The daemon looks down: (re)spawn it in tmux window 0 and wait for a fresh
+   daemon.port."
+  [{:keys [cfg state repo]}]
+  (when-not (and (tmux/running? cfg)
+                 (contains? (set (tmux/list-windows cfg)) "daemon"))
+    (fs/delete-if-exists (config/port-file state))
+    (tmux/ensure-session cfg {:window "daemon" :dir repo :cmd (daemon-cmd cfg)})
+    (when-not (contains? (set (tmux/list-windows cfg)) "daemon")
+      (tmux/new-window cfg {:wname "daemon" :dir repo :cmd (daemon-cmd cfg)})))
+  (loop [n 0]
+    (when-not (fs/exists? (config/port-file state))
+      (if (> n 150)
+        (throw (ex-info "Daemon did not come up — check daemon.log."
+                        {:log (config/log-file state)}))
+        (do (Thread/sleep 100) (recur (inc n)))))))
+
+(defn send!
+  "Send a request; if the daemon is down, start it (tmux window 0) and retry
+   once. Returns the daemon's reply map ({:ok ...} or {:error ...})."
+  [{:keys [state] :as proj} req]
+  (try
+    (connect state req)
+    (catch Exception _
+      (ensure-daemon! proj)
+      (connect state req))))
+(ns compositor.tui
+  "M4: the status pane — a charm.clj (Bubble Tea for Clojure) app, usually in
+   the 'ui' tmux window. A live, self-refreshing session list over the same
+   daemon socket the CLI uses; one-key actions drive the same daemon commands.
+
+   Elm-shaped: `update-fn` and `view` are pure over a state map; every daemon
+   call is an async charm command producing a message, so the UI never blocks
+   on jj. One rolling fetch command re-arms itself on every ::status message —
+   that single chain is the whole subscription story.
+
+   Keys: ↑/↓ (or j/k) select · n new take · t/space toggle · K keep · D drop
+         s stack (then the target's id digit) · a absorb · u undo · q quit"
+  (:refer-clojure :exclude [run!])
+  (:require [compositor.client :as client]
+            [charm.program :as program]
+            [charm.message :as msg]
+            [charm.components.list :as item-list]
+            [charm.components.text-input :as text-input]
+            [charm.style.core :as style]
+            [clojure.string :as str]))
+
+;; ── rows ─────────────────────────────────────────────────────────────────────
+
+(def header-row (format "%-3s %-12s %-3s %-13s %s" "id" "state" "on?" "change" "intent"))
+
+(defn row
+  "One session as a fixed-width list row (mirrors `comp ls`)."
+  [{:keys [id state applied change-id intent exclusive last-error]}]
+  (format "%-3s %-12s %-3s %-13s %s%s%s"
+          id state (if applied "▣" "☐")
+          (if change-id (subs change-id 0 (min 12 (count change-id))) "-")
+          (or intent "")
+          (if exclusive "  ⚑ exclusive" "")
+          (if last-error (str "  ⚠ " last-error) "")))
+
+(defn- truncate [s width]
+  (if (and (pos? width) (> (count s) width)) (str (subs s 0 (dec width)) "…") s))
+
+;; ── commands (async; each produces exactly one message) ──────────────────────
+
+(defn- fetch-cmd
+  "Poll the daemon for status after `delay-ms`. The ::status handler re-arms
+   this, forming one rolling refresh chain."
+  [proj delay-ms]
+  (program/cmd
+   (fn []
+     (when (pos? delay-ms) (Thread/sleep (long delay-ms)))
+     (try {:type ::status :status (:ok (client/send! proj {:cmd "status"}))}
+          (catch Exception e {:type ::status :error (ex-message e)})))))
+
+(defn- op-cmd
+  "Run one daemon command; report success/failure as an ::op-done message."
+  [proj label req]
+  (program/cmd
+   (fn []
+     (try (let [{:keys [error]} (client/send! proj req)]
+            {:type ::op-done :label label :error error})
+          (catch Exception e {:type ::op-done :label label :error (ex-message e)})))))
+
+;; ── model ────────────────────────────────────────────────────────────────────
+
+(defn initial-state [proj]
+  {:proj proj
+   :sessions []
+   :collisions {}
+   :last-op nil
+   :daemon-ok? false
+   :daemon-error nil
+   :list (item-list/item-list [] :height 0 :show-title false)
+   :mode :normal                      ; :normal | :new | :stack
+   :input (text-input/text-input :prompt "intent: " :placeholder "describe the take")
+   :busy nil
+   :flash nil
+   :width 100 :height 30})
+
+(defn- selected-session [state]
+  (get (:sessions state) (item-list/selected-index (:list state))))
+
+;; ── update ───────────────────────────────────────────────────────────────────
+
+(defn- start-op
+  "Mark busy and fire the daemon command."
+  [state label req]
+  [(assoc state :busy label :flash nil) (op-cmd (:proj state) label req)])
+
+(defn- handle-normal-key [state m]
+  (let [sel (selected-session state)]
+    (cond
+      (msg/key-match? m "q")   [state program/quit-cmd]
+      (:busy state)            [state nil]              ; one op at a time
+      (msg/key-match? m "n")   [(assoc state :mode :new
+                                        :input (text-input/text-input
+                                                :prompt "intent: "
+                                                :placeholder "describe the take"))
+                                nil]
+      (msg/key-match? m "a")   (start-op state "absorb" {:cmd "absorb" :args []})
+      (msg/key-match? m "u")   (start-op state "undo" {:cmd "undo" :args []})
+      (and sel (or (msg/key-match? m "t") (msg/key-match? m " ")))
+      (start-op state (str "toggle " (:id sel)) {:cmd "toggle" :args [(str (:id sel))]})
+      (and sel (msg/key-match? m "K"))
+      (start-op state (str "keep " (:id sel)) {:cmd "keep" :args [(str (:id sel))]})
+      (and sel (msg/key-match? m "D"))
+      (start-op state (str "drop " (:id sel)) {:cmd "drop" :args [(str (:id sel))]})
+      (and sel (msg/key-match? m "s"))
+      [(assoc state :mode :stack) nil]
+      :else
+      (let [[lst _] (item-list/list-update (:list state) m)]
+        [(assoc state :list lst) nil]))))
+
+(defn- handle-new-key [state m]
+  (cond
+    (msg/key-match? m :escape) [(assoc state :mode :normal) nil]
+    (msg/key-match? m :enter)
+    (let [intent (str/trim (text-input/value (:input state)))]
+      (if (str/blank? intent)
+        [(assoc state :mode :normal) nil]
+        (let [[state' cmd] (start-op (assoc state :mode :normal)
+                                     (str "new \"" intent "\"")
+                                     {:cmd "new" :args [intent]})]
+          [state' cmd])))
+    :else
+    (let [[input _] (text-input/text-input-update (:input state) m)]
+      [(assoc state :input input) nil])))
+
+(defn- handle-stack-key [state m]
+  (let [sel    (selected-session state)
+        target (some #(when (msg/key-match? m (str %)) %) (range 1 10))]
+    (if (and sel target (not= target (:id sel)))
+      (let [[state' cmd] (start-op (assoc state :mode :normal)
+                                   (str "stack " (:id sel) " onto " target)
+                                   {:cmd "stack" :args [(str (:id sel)) (str target)]})]
+        [state' cmd])
+      [(assoc state :mode :normal) nil])))          ; any other key cancels
+
+(defn update-fn [state m]
+  (cond
+    (msg/key-match? m "ctrl+c") [state program/quit-cmd]
+    (msg/quit? m)               [state program/quit-cmd]
+
+    (msg/window-size? m)
+    [(assoc state :width (:width m) :height (:height m)) nil]
+
+    (= ::status (:type m))
+    (let [{:keys [status error]} m
+          sessions (vec (sort-by :id (:sessions status)))
+          w        (:width state)]
+      [(-> state
+           (assoc :sessions sessions
+                  :daemon-ok? (nil? error)
+                  :daemon-error error
+                  :collisions (or (:collisions status) {})
+                  :last-op (:last-op status))
+           (update :list item-list/set-items (mapv #(truncate (row %) (- w 3)) sessions)))
+       (fetch-cmd (:proj state) 500)])
+
+    (= ::op-done (:type m))
+    [(assoc state :busy nil
+            :flash (if (:error m)
+                     (str "✗ " (:label m) " — " (:error m))
+                     (str "✓ " (:label m))))
+     nil]
+
+    (msg/key-press? m)
+    (case (:mode state)
+      :new   (handle-new-key state m)
+      :stack (handle-stack-key state m)
+      (handle-normal-key state m))
+
+    :else [state nil]))
+
+;; ── view ─────────────────────────────────────────────────────────────────────
+
+(def ^:private gray (style/ansi256 245))
+
+(defn view [{:keys [sessions list mode input busy flash daemon-ok? daemon-error
+                    collisions width] :as state}]
+  (let [title  (style/styled "compositor" :bold true)
+        daemon (if daemon-ok?
+                 (style/styled "● daemon" :fg style/green)
+                 (style/styled (str "○ " (or daemon-error "connecting…")) :fg style/red))
+        body   (if (seq sessions)
+                 (str "  " (style/styled header-row :bold true) "\n"
+                      (item-list/list-view list))
+                 (str "  " (style/styled "(no takes yet — press n to start one)" :fg gray)))
+        banner (when (seq collisions)
+                 (style/styled
+                  (truncate (str "⚠ composite conflicted: "
+                                 (str/join "  " (for [[f ids] collisions]
+                                                  (str f " (s" (str/join ",s" ids) ")")))
+                             " — stack (s) or send the take back")
+                            (- width 2))
+                  :fg style/red))
+        prompt (case mode
+                 :new   (text-input/text-input-view input)
+                 :stack (str "stack " (:id (selected-session state))
+                             " onto which take? press its id digit (any other key cancels)")
+                 nil)
+        status (cond busy  (style/styled (str "… " busy) :fg style/yellow)
+                     flash flash
+                     :else "")
+        footer (style/styled
+                "↑/↓ select · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit"
+                :fg gray)]
+    (str title "   " daemon "\n\n"
+         body "\n"
+         (when banner (str "\n" banner "\n"))
+         "\n"
+         (when prompt (str prompt "\n"))
+         status "\n"
+         footer)))
+
+;; ── entry ────────────────────────────────────────────────────────────────────
+
+(defn run!
+  "Block running the status pane. Pings first so a down daemon is started
+   before we take over the screen."
+  [proj]
+  (client/send! proj {:cmd "ping"})
+  (program/run {:init   (fn [] [(initial-state proj) (fetch-cmd proj 0)])
+                :update update-fn
+                :view   view
+                :alt-screen true
+                :fps 30}))
 (ns compositor.store
   "Session-record persistence. Authoritative only for what the repo can't know:
    intent text, the short human id, tmux window names, state-machine timestamps
@@ -1162,7 +5069,8 @@
       (throw t))))
 (ns compositor.main
   "CLI entry + dispatch. `comp <cmd>`:
-     init                     set up the project, launch daemon + dev server
+     init                     set up the project, launch daemon + dev server + ui
+     ui                       the status pane: live session list, one-key actions
      new \"<intent>\"           spawn a session (agent in its own window)
      ls                       list sessions
      status                   sessions + megamerge + collisions + last op
@@ -1176,21 +5084,20 @@
      app                      open the stage in the browser
      _daemon                  (internal) run the daemon loop
 
-   Mutating commands go over the daemon socket so they serialize with the watch
-   loop. `ls`/`app` are the exceptions: `ls` reads the socket too (single source
-   of truth is the running daemon); `app` and `init` are local."
+   Mutating commands go over the daemon socket (compositor.client) so they
+   serialize with the watch loop. `ls`/`status` read the socket too — the
+   single source of truth is the running daemon; `app` and `init` are local.
+   The ui is required lazily so plain CLI calls never pay charm.clj's load."
   (:require [compositor.config :as config]
             [compositor.store :as store]
             [compositor.jj :as jj]
             [compositor.tmux :as tmux]
             [compositor.graph :as graph]
             [compositor.daemon :as daemon]
+            [compositor.client :as client]
             [babashka.fs :as fs]
             [babashka.process :as p]
-            [clojure.edn :as edn]
-            [clojure.string :as str]
-            [clojure.java.io :as io])
-  (:import [java.net Socket]))
+            [clojure.string :as str]))
 
 (defn- load-proj
   "Build the {:ctx :cfg :store :state} map for the repo containing cwd."
@@ -1201,64 +5108,6 @@
                   (throw (ex-info "Not initialized here — run `comp init`." {:repo repo})))]
     {:ctx (config/context repo cfg) :cfg cfg
      :store (store/open state) :state state :repo repo}))
-
-;; ── daemon command resolution ────────────────────────────────────────────────
-
-(defn- sh-quote [s] (str "'" (str/replace s "'" "'\\''") "'"))
-
-(defn- daemon-cmd
-  "The shell command tmux window 0 runs. Resolved from how *this* process was
-   invoked, so `comp init` works from an install and from a source checkout
-   alike: explicit :daemon-cmd config beats `comp` on PATH (bbin/Homebrew),
-   beats the uberscript we're running from, beats `bb --config <bb.edn>` (a
-   source checkout)."
-  [cfg]
-  (or (:daemon-cmd cfg)
-      (when (fs/which "comp") "comp _daemon")
-      (when-let [f (System/getProperty "babashka.file")]
-        (str (sh-quote (str (fs/canonicalize f))) " _daemon"))
-      (when-let [c (System/getProperty "babashka.config")]
-        (str "bb --config " (sh-quote (str (fs/canonicalize c))) " comp _daemon"))
-      "comp _daemon"))
-
-;; ── client transport ─────────────────────────────────────────────────────────
-
-(defn- connect-daemon [state req]
-  (let [pf (config/port-file state)]
-    (when-not (fs/exists? pf)
-      (throw (ex-info "Daemon not running (no daemon.port)." {})))
-    (let [port (parse-long (str/trim (slurp pf)))]
-      (with-open [sock (Socket. "127.0.0.1" (int port))]
-        (let [out (io/writer sock) in (io/reader sock)]
-          (.write out (pr-str req)) (.write out "\n") (.flush out)
-          (edn/read-string (.readLine in)))))))
-
-(defn- ensure-daemon!
-  "The daemon looks down: (re)spawn it in tmux window 0 and wait for a fresh
-   daemon.port. Reconcile-on-boot makes this safe at any moment (review F10)."
-  [{:keys [cfg state repo]}]
-  (when-not (and (tmux/running? cfg)
-                 (contains? (set (tmux/list-windows cfg)) "daemon"))
-    (fs/delete-if-exists (config/port-file state))
-    (tmux/ensure-session cfg {:window "daemon" :dir repo :cmd (daemon-cmd cfg)})
-    (when-not (contains? (set (tmux/list-windows cfg)) "daemon")
-      (tmux/new-window cfg {:wname "daemon" :dir repo :cmd (daemon-cmd cfg)})))
-  (loop [n 0]
-    (when-not (fs/exists? (config/port-file state))
-      (if (> n 150)
-        (throw (ex-info "Daemon did not come up — check daemon.log."
-                        {:log (config/log-file state)}))
-        (do (Thread/sleep 100) (recur (inc n)))))))
-
-(defn- send-daemon
-  "Send a request; if the daemon is down, start it (tmux window 0) and retry
-   once (plan §2)."
-  [{:keys [state] :as proj} req]
-  (try
-    (connect-daemon state req)
-    (catch Exception _
-      (ensure-daemon! proj)
-      (connect-daemon state req))))
 
 (defn- reply! [{:keys [ok error]}]
   (if error
@@ -1294,16 +5143,18 @@
     (check-gitignore repo)
     (when-not (graph/initialized? proj)               ; re-init = ensure up, not re-create
       (graph/init! proj))
-    (tmux/ensure-session cfg {:window "daemon" :dir (:repo proj) :cmd (daemon-cmd cfg)})
+    (tmux/ensure-session cfg {:window "daemon" :dir repo :cmd (client/daemon-cmd cfg)})
     (let [wins (set (tmux/list-windows cfg))]
       (when-not (wins "daemon")
-        (tmux/new-window cfg {:wname "daemon" :dir (:repo proj) :cmd (daemon-cmd cfg)}))
+        (tmux/new-window cfg {:wname "daemon" :dir repo :cmd (client/daemon-cmd cfg)}))
       (when-not (wins "dev")
         (tmux/new-window cfg {:wname "dev" :dir (config/dev-ws-dir state)
-                              :cmd (:dev-server-cmd cfg)})))
-    (println (str "✓ Initialized. Daemon + dev server are running in " (:mux cfg) "."))
-    (println (str "  Attach:  " (:mux cfg) " attach"))
-    (println "  Then:    comp new \"add a dark mode toggle\"")))
+                              :cmd (:dev-server-cmd cfg)}))
+      (when-not (wins "ui")
+        (tmux/new-window cfg {:wname "ui" :dir repo :cmd (client/ui-cmd cfg)})))
+    (println (str "✓ Initialized. Daemon, dev server and status pane are running in " (:mux cfg) "."))
+    (println (str "  Attach:  " (:mux cfg) " attach    (the 'ui' window is the cockpit)"))
+    (println "  Or:      comp new \"add a dark mode toggle\"  /  comp ui  from any shell")))
 
 ;; ── ls rendering ─────────────────────────────────────────────────────────────
 
@@ -1327,22 +5178,27 @@
     (case cmd
       "init"    (cmd-init more)
       "_daemon" (daemon/start (load-proj))
-      "new"     (reply! (send-daemon (load-proj) {:cmd "new" :args [(str/join " " more)]}))
-      "ls"      (let [{:keys [ok error]} (send-daemon (load-proj) {:cmd "ls"})]
+      "ui"      (do (require 'compositor.tui)          ; lazy: only the ui pays for charm
+                    ((resolve 'compositor.tui/run!) (load-proj)))
+      "new"     (reply! (client/send! (load-proj) {:cmd "new" :args [(str/join " " more)]}))
+      "ls"      (let [{:keys [ok error]} (client/send! (load-proj) {:cmd "ls"})]
                   (if error
                     (do (binding [*out* *err*] (println "✗" error)) (System/exit 1))
                     (print-sessions ok)))
-      "status"  (reply! (send-daemon (load-proj) {:cmd "status"}))
-      "toggle"  (reply! (send-daemon (load-proj) {:cmd "toggle" :args (vec more)}))
-      "keep"    (reply! (send-daemon (load-proj) {:cmd "keep"   :args (vec more)}))
-      "drop"    (reply! (send-daemon (load-proj) {:cmd "drop"   :args (vec more)}))
-      "stack"   (reply! (send-daemon (load-proj) {:cmd "stack"  :args (vec more)}))
-      "send"    (reply! (send-daemon (load-proj) {:cmd "send"   :args (vec more)}))
-      "absorb"  (reply! (send-daemon (load-proj) {:cmd "absorb" :args []}))
-      "undo"    (reply! (send-daemon (load-proj) {:cmd "undo"   :args (vec more)}))
+      "status"  (reply! (client/send! (load-proj) {:cmd "status"}))
+      "toggle"  (reply! (client/send! (load-proj) {:cmd "toggle" :args (vec more)}))
+      "keep"    (reply! (client/send! (load-proj) {:cmd "keep"   :args (vec more)}))
+      "drop"    (reply! (client/send! (load-proj) {:cmd "drop"   :args (vec more)}))
+      "stack"   (reply! (client/send! (load-proj) {:cmd "stack"  :args (vec more)}))
+      "send"    (reply! (client/send! (load-proj) {:cmd "send"   :args (vec more)}))
+      "absorb"  (reply! (client/send! (load-proj) {:cmd "absorb" :args []}))
+      "undo"    (reply! (client/send! (load-proj) {:cmd "undo"   :args (vec more)}))
       "app"     (let [{:keys [cfg]} (load-proj)]
                   (p/shell {:continue true} "bash" "-c" (:open-app-cmd cfg)))
       (do (binding [*out* *err*]
-            (println "usage: comp <init|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
+            (println "usage: comp <init|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
           (System/exit 2)))))
-(ns user (:require [compositor.main])) (apply compositor.main/-main *command-line-args*)
+(ns compositor.uber
+  (:require [compositor.main] [compositor.tui]))
+(defn -main [& args] (apply compositor.main/-main args))
+(ns user (:require [compositor.uber])) (apply compositor.uber/-main *command-line-args*)

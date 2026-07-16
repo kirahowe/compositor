@@ -10,14 +10,14 @@ for the (evidence-backed) design review, [`docs/PLAN.md`](docs/PLAN.md) for the
 implementation plan, and [`docs/concurrency-notes.md`](docs/concurrency-notes.md)
 for the daemon's concurrency model.
 
-> **Status: M0–M3 core, verified end-to-end locally.** Every milestone's exit
+> **Status: M0–M4, verified end-to-end locally.** Every milestone's exit
 > criterion is a scripted, hermetic test and all are green — the M1 loop
-> (`bb e2e`), M2 crash-recovery (`bb recovery`), and the M3 conflict/absorb/
-> exclusive flows (`bb conflict`) — driven through the real daemon, real tmux,
-> and a real dev server, with scripted fake agents. See
-> [`TESTING.md`](TESTING.md) for exactly what is and isn't proven (a live
-> `claude` session and the F8 agent-done hooks are the notable not-yets; M4's
-> status pane is not started).
+> (`bb e2e`), M2 crash-recovery (`bb recovery`), the M3 conflict/absorb/
+> exclusive flows (`bb conflict`), and the M4 status pane driven by real
+> tmux keystrokes (`bb tui`) — through the real daemon, real tmux, and a
+> real dev server, with scripted fake agents. See [`TESTING.md`](TESTING.md)
+> for exactly what is and isn't proven (a live `claude` session and the F8
+> agent-done hooks are the notable not-yets).
 
 ## Requirements
 
@@ -43,7 +43,29 @@ bb --version                                # expect ≥ 1.12.218
 cd your-project
 bb --config /path/to/compositor/bb.edn comp init      # from source
 # or, once installed via bbin/Homebrew:
-comp init
+comp init            # daemon + dev server + status pane, all in tmux
+tmux -L compositor attach                             # the 'ui' window:
+```
+
+```
+compositor   ● daemon
+
+  id  state        on? change        intent
+  1   running      ▣   xqrnzxlrtkrp  add a dark mode toggle
+> 2   running      ▣   yotpstloxupq  make the footer sticky
+
+↑/↓ select · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit
+```
+
+**The status pane is the cockpit.** `n` starts a take (type the intent, the
+agent spawns in its own window); `t` toggles the selected take in and out of
+the running app; `K` lands it on trunk; `D` abandons it; when two takes
+collide the pane says so on both rows — `s` stacks the selected take onto
+another (press the target's id), `a` absorbs your hand-tweaks from the dev
+app back into whichever take owns them, `u` undoes the last command. The
+same verbs exist as CLI commands (they drive the same daemon):
+
+```
 comp new "add a dark mode toggle"
 comp ls              # sessions, applied state, ⚠ collision badges
 comp toggle 2        # the running app changes under your cursor
@@ -53,7 +75,12 @@ comp send 3 "resolve the conflict markers, keep both behaviors"
 comp absorb          # hand-tweaks in the dev app flow back into their takes
 comp undo            # restore the state before the last comp command
 comp status          # megamerge + collisions + last op, as data
+comp ui              # the status pane, in whatever terminal you're in
 ```
+
+The tmux session (`tmux -L compositor`) holds everything: window 0 the
+daemon, `dev` the dev server, `ui` the status pane, and one window per
+agent — switch to a take's window to watch or talk to its agent.
 
 If the daemon is down, any `comp` command starts it (tmux window 0) and
 retries; `reconcile()` on boot makes that safe at any moment — after a crash,
@@ -68,15 +95,18 @@ bb integration   # jj/tmux command-sequence test (needs jj + tmux)
 bb e2e           # M1 exit criterion, live: daemon + tmux + dev server + fake agents
 bb recovery      # M2 exit criterion: kill -9 + sabotage, reconcile repairs
 bb conflict      # M3 exit criterion: collide/stack/resolve, absorb, exclusive+DB hooks
+bb tui           # M4 exit criterion: drive the status pane with real tmux keystrokes
 bb lint          # clj-kondo (zero warnings)
-bb gen-script    # emit the standalone ./compositor uberscript
+bb gen-script    # emit the standalone ./compositor uberscript (inlines charm.clj)
 ```
 
 ## Layout
 
 ```
 src/compositor/
-  main.clj       CLI dispatch + init + client transport (auto-starts the daemon)
+  main.clj       CLI dispatch + init (ui loads lazily so plain calls stay fast)
+  client.clj     socket transport shared by CLI + tui; auto-starts the daemon
+  tui.clj        the status pane: charm.clj (Bubble Tea for Clojure), Elm-shaped
   jj.clj         the single jj contract: templates→data, the serialization queue
   tmux.clj       socket-scoped tmux driver
   graph.clj      megamerge lifecycle (create once, rebase -s in place) + collision badges

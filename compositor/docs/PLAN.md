@@ -335,12 +335,17 @@ the intelligence lives in them, not in us.
 
 ## 7. Milestones
 
-> **Status (2026-07-14).** M0–M2: done, each exit criterion a scripted green
-> test (see `../TESTING.md`). M3: core done — absorb, collision badges,
-> stack/send-back, exclusive + DB hooks (`bb conflict`) — with agent-done
-> hooks (F8) deliberately deferred: per-agent and version-sensitive, they
-> need a live `claude`/`codex` to verify honestly; reconcile's window check
-> provides the idle fallback meanwhile. M4: not started.
+> **Status (2026-07-15).** M0–M4: done, each exit criterion a scripted green
+> test (see `../TESTING.md`). M3 note: agent-done hooks (F8) deliberately
+> deferred — per-agent and version-sensitive, they need a live
+> `claude`/`codex` to verify honestly; reconcile's window check provides the
+> idle fallback meanwhile. M4 went slightly beyond the plan's read-only list:
+> the pane also *drives* the daemon (new/toggle/keep/drop/stack/absorb/undo
+> as single keys) — that's what makes the tool usable without memorizing the
+> CLI. charm.clj is a static `:deps` entry (not runtime `add-deps`): pure
+> Clojure on bb's bundled JLine3, so `gen-script` inlines it and the
+> uberscript stays self-contained; the CLI requires the tui lazily so plain
+> `comp` calls don't pay its load.
 
 **M0 — skeleton (half a day).** `jj.clj` wrapper + `tmux.clj` driver +
 `store.clj` + `comp init` (including F3 config write and the F11 gitignore

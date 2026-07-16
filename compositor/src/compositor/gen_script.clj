@@ -8,12 +8,20 @@
             [clojure.string :as str]))
 
 (def ^:private target "./compositor")
+(def ^:private shim "src/compositor/uber.clj")
 
 (defn -main [& _]
   (fs/delete-if-exists target)          ; bb uberscript refuses to overwrite
+  ;; A throwaway entry ns that *statically* requires the tui (main loads it
+  ;; lazily so plain CLI calls never pay charm.clj's load) — this is what
+  ;; makes uberscript inline charm, so `comp ui` works from the artifact.
+  (spit shim (str "(ns compositor.uber\n"
+                  "  (:require [compositor.main] [compositor.tui]))\n"
+                  "(defn -main [& args] (apply compositor.main/-main args))\n"))
   (let [{:keys [exit err]}
-        (p/shell {:out :string :err :string :continue true}
-                 "bb" "uberscript" target "-m" "compositor.main")]
+        (try (p/shell {:out :string :err :string :continue true}
+                      "bb" "uberscript" target "-m" "compositor.uber")
+             (finally (fs/delete-if-exists shim)))]
     (when-not (zero? exit)
       (binding [*out* *err*] (println "uberscript failed:" err))
       (System/exit 1)))

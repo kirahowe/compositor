@@ -1,10 +1,12 @@
 {:paths ["src" "resources" "test"]
  :min-bb-version "1.12.218"     ; latest; ≥1.12.215 gives bundled JLine3 for the charm.clj TUI
- :deps {}
- ;; Everything the daemon needs at runtime is either built into bb
+ ;; charm.clj (Bubble Tea for Clojure) drives the M4 status pane; pure Clojure
+ ;; on bb's bundled JLine3, so the generated uberscript inlines it and stays
+ ;; self-contained. Everything else the daemon needs is built into bb
  ;; (clojure.core.async, cheshire, babashka.process, babashka.fs) or a pod
- ;; loaded on demand (org.babashka/fswatcher, pod-babashka-go-sqlite3 at M2).
- ;; No Maven deps => the generated uberscript is self-contained.
+ ;; loaded on demand (org.babashka/fswatcher, pod-babashka-go-sqlite3 later).
+ :deps {io.github.timokramer/charm.clj
+        {:git/tag "v0.2.71" :git/sha "38e6823dc85ec932eefe2ad9c1f204307674c24f"}}
 
  :bbin/bin {comp {:main-opts ["-m" "compositor.main"]}}
 
@@ -20,11 +22,13 @@
                :requires ([clojure.test :as t]
                           [compositor.jj-test]
                           [compositor.graph-test]
-                          [compositor.config-test])
+                          [compositor.config-test]
+                          [compositor.tui-test])
                :task     (let [{:keys [fail error]}
                                (t/run-tests 'compositor.jj-test
                                             'compositor.graph-test
-                                            'compositor.config-test)]
+                                            'compositor.config-test
+                                            'compositor.tui-test)]
                            (System/exit (if (pos? (+ fail error)) 1 0)))}
 
   integration {:doc  "Shell-level jj/tmux integration test (needs jj + tmux)"
@@ -38,6 +42,9 @@
 
   conflict    {:doc  "M3 conflict-flow test: collide/stack/resolve, absorb, exclusive+DB hooks (same deps as e2e)"
                :task (shell "bash" "test/conflict.sh")}
+
+  tui         {:doc  "M4 status-pane test: drive the charm.clj ui with real tmux keystrokes (same deps as e2e)"
+               :task (shell "bash" "test/tui.sh")}
 
   lint        {:doc  "clj-kondo static analysis"
                :task (shell "clj-kondo" "--lint" "src" "test")}

@@ -5,7 +5,7 @@ bb 1.12.218, jj 0.43.0, tmux 3.6a, python 3.14. Run the whole ladder with:
 
 ```
 cd compositor
-bb lint && bb test && bb integration && bb e2e && bb recovery && bb conflict
+bb lint && bb test && bb integration && bb e2e && bb recovery && bb conflict && bb tui
 ```
 
 ## The test layers (all green)
@@ -13,11 +13,12 @@ bb lint && bb test && bb integration && bb e2e && bb recovery && bb conflict
 | Layer | What it proves | How |
 |---|---|---|
 | `bb lint` | clj-kondo, zero warnings | static |
-| `bb test` | the jj serialization queue (the daemon's whole concurrency story), config validation, megamerge parent-set | pure bb, no jj/tmux needed |
+| `bb test` | the jj serialization queue (the daemon's whole concurrency story), config validation, megamerge parent-set, the TUI's Elm update/view (key → op transitions, input/stack modes, rendering) | pure bb, no jj/tmux needed |
 | `bb integration` | the exact jj/tmux **command sequences** the bb code issues (init → new×2 → snapshot → rebuild → materialize → toggle → keep → conflict) | raw CLI mirror of `session.clj`/`graph.clj`, `test/integration.sh` |
 | `bb e2e` — **M1 exit criterion** | the real daemon, real tmux, a real dev server; two agents edit different files and both edits reach the *running app*; toggling one off removes it live; keep is a byte-identical visual no-op; drop snaps back | fake agents (a script in a real tmux window, cwd = its session workspace), `test/e2e.sh` |
 | `bb recovery` — **M2 exit criterion** | kill -9 the daemon, sabotage the repo behind the store's back (abandon a change = a drop that died halfway; move trunk onto a take = a keep that died halfway; rm -rf a workspace); any `comp` command auto-restarts the daemon, and boot `reconcile()` makes `comp ls` tell the truth; `comp undo` restores a toggle through op restore | `test/recovery.sh` |
 | `bb conflict` — **M3 exit criterion** | the spec §8 scenario: two takes collide on one line → the app keeps the last good composite and both takes get ⚠ badges → absorb is gated (F6) → stack the newcomer, markers land in its workspace (F7) → the "agent" resolves → composite goes clean, badges clear. Then §10 absorb (hand-tweak lands in the owning take; leftovers reported) and §9 exclusivity (a take touching migrations demotes itself; DB snapshot/restore hooks bracket its solo stage time) | `test/conflict.sh` |
+| `bb tui` — **M4 exit criterion** | the status pane is a real charm.clj app in a real tmux window, driven by *actual keystrokes* (`tmux send-keys`) and read by *actual screen scrapes* (`capture-pane`): init spawns it, a CLI-created take appears live, `t` toggles the take out of the running app, `n` + a typed intent creates a session, `K` lands the selected take on trunk, `q` quits | `test/tui.sh` |
 | jj data-model claims | the 16 assertions the whole design rests on | `docs/experiments/verify-jj-claims.sh`, jj 0.43.0 |
 
 The e2e-style suites are hermetic: each run gets its own tmux socket, its own
@@ -39,7 +40,6 @@ suites drive.)*
   M3): they're per-agent and version-sensitive, and shipping them unverified
   would be worse than the fallback — reconcile marks a session `idle` when its
   window is gone. No `readyAt` yet.
-- **M4** (the charm.clj status pane) is not started.
 
 ## Known gaps / notes
 
