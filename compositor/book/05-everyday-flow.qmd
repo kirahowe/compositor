@@ -1,0 +1,191 @@
+# The everyday flow {#sec-everyday}
+
+One take at a time is a pleasant way to work, but it's not why compositor
+exists. This chapter is about the steady state: several agents in flight,
+the status pane as your cockpit, and the small set of verbs you'll use all
+day.
+
+## Several takes at once
+
+Intents are cheap. Spawn them as they occur to you:
+
+```bash
+comp new "add a dark mode toggle"
+comp new "make the footer sticky"
+comp new "empty state for the search results page"
+```
+
+Three agents are now working in three isolated workspaces, none aware of
+the others, while the stage composites all three onto what's live. Your
+browser shows the sum. `comp ls` shows the parts:
+
+```
+id  state        on?  change        intent
+1   running      ▣    xqrnzxlrtkrp  add a dark mode toggle
+2   running      ▣    yotpstloxupq  make the footer sticky
+3   running      ▣    wmzkqnrsvtwp  empty state for the search results page
+```
+
+Reading the columns:
+
+- **state** — `running` (agent at work, or at least its window is alive),
+  `needs-rebase` (this take currently conflicts — see [@sec-collisions]),
+  `idle` (its agent window is gone; the work is intact — attach and rerun
+  the agent, or drop it). You may glimpse `drafting` for the instant between
+  record and workspace creation.
+- **on?** — `▣` applied (on stage), `☐` not. The stage is always
+  *live + every `▣` row*.
+- **change** — the take's permanent ID in the underlying store. You never
+  type it; it's there so a row is recognizable even as everything else
+  about it changes.
+- Trailing `⚠ …` text is a badge: a stalled agent, a collision, an error
+  from the last operation on that take. Badges are how compositor talks to
+  you; an unexplained state always has one.
+
+## The status pane
+
+`comp ls` is a snapshot; the **`ui` window** is the same list, live,
+refreshing twice a second, with one-key verbs. Most people park a terminal
+on it and drive from there:
+
+```
+compositor   ● daemon
+
+  id  state        on? change        intent
+  1   running      ▣   xqrnzxlrtkrp  add a dark mode toggle
+> 2   running      ▣   yotpstloxupq  make the footer sticky
+  3   running      ▣   wmzkqnrsvtwp  empty state for the search results page
+
+↑/↓ select · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit
+```
+
+| Key | Action |
+|---|---|
+| `↑`/`↓` (or `j`/`k`) | Select a row |
+| `n` | New take — type the intent, Enter to spawn, Esc to cancel |
+| `t` or Space | Toggle the selected take on/off stage |
+| `K` | Keep the selected take (capital — it's load-bearing) |
+| `D` | Drop the selected take (also capital, also load-bearing) |
+| `s` | Stack the selected take onto another — then press the target's id digit ([@sec-collisions]) |
+| `a` | Absorb hand-tweaks (below) |
+| `u` | Undo the last command |
+| `q` | Quit the pane (nothing else stops — it's just a view) |
+
+The pane runs one operation at a time: while something's in flight it shows
+`… toggle 2` and ignores further verbs, then flashes `✓ toggle 2` (or a
+`✗` with the error). The `● daemon` dot going red means the daemon is
+unreachable; any `comp` command (or just waiting — the pane keeps trying)
+brings it back.
+
+The same verbs exist as CLI commands, and they drive the same daemon —
+mix freely. `comp ui` runs this pane in any terminal, tmux or not.
+
+## Reviewing by toggling
+
+With three takes on stage, the app shows everything at once — that's the
+point, "does the *product* feel right". But when you want to isolate one
+take's contribution, toggling is instant A/B:
+
+```bash
+comp toggle 2   # footer un-sticks — so that's what take 2 was doing
+comp toggle 2   # and back
+```
+
+Toggling off doesn't pause the agent — it keeps working in its workspace;
+you've just taken its work off stage. Toggle it back on any time and the
+stage picks up everything it did in the meantime. Some people keep
+speculative takes off stage by default and bring them on one at a time for
+evaluation; the composite is whatever set you say it is.
+
+## Talking to agents
+
+Each take's window (`s1`, `s2`, …) is the full, real agent CLI — its
+transcript, its permission prompts, its plan mode. Two ways in:
+
+- **Go there:** `C-b w`, pick the window, type. This is the right place for
+  anything interactive.
+- **Send from outside:** `comp send 2 "use the same easing as the header
+  animation"` types into the agent's window without you leaving where you
+  are. Good for quick redirects mid-review.
+
+Compositor never summarizes, wraps, or filters the agent. If the agent asks
+a question, it's sitting in its window waiting for you — the stalled-take
+badge (after 90 quiet seconds) is your nudge to go look.
+
+## Hand-tweaks and absorb
+
+You're poking at the stage and a padding value bothers you. It's a
+two-character fix. Summoning an agent for it would be absurd — so don't.
+The dev server's workspace is a real checkout: open it in your editor, make
+the tweak, watch hot reload apply it. (`comp config` prints the state root;
+the dev workspace is `ws/dev` under it.)
+
+The tweak currently lives in a scratch area that belongs to no take. Now:
+
+```bash
+$ comp absorb
+{:leftover []}
+```
+
+Absorb routes each edited hunk back into **whichever take owns those
+lines** — your padding fix becomes part of take 1's work, exactly as if its
+agent had made it, and lands with it when you keep. The agent sees the
+amended file in its workspace too, so you haven't forked reality behind its
+back.
+
+Two things absorb will tell you rather than guess about:
+
+- **Leftovers.** A tweak to lines *no* take touched can't be attributed;
+  it stays in scratch and is listed in `:leftover`, with a hint: those
+  edits belong to what's live, so make them a take —
+  `comp new "..."` — and re-apply them there. (Scratch is never landed
+  directly; every change that reaches trunk goes through a take.)
+- **Conflicted composite.** While two takes collide, absorb refuses to run
+  (attribution would be ambiguous at best). Resolve the collision first —
+  [@sec-collisions].
+
+## Keep, and what happens to the others
+
+`comp keep 1` does more than land take 1 — it also rebases every surviving
+take onto the new trunk, immediately. Usually that's invisible. When a
+survivor *does* overlap with what just landed, it flips to `needs-rebase`
+with a collision badge, and the next chapter's tools apply. Keep itself is
+gated: a take that conflicts with what's live won't land until its agent
+resolves the collision — you can't accidentally promote conflict markers
+into trunk.
+
+`comp drop 3` abandons a take: window closed, workspace deleted, stage
+snaps back. Drop freely; that's what takes are for.
+
+## Undo
+
+Every mutating command records the state it started from, and:
+
+```bash
+comp undo
+```
+
+restores it — a toggle un-toggles, a drop un-drops (workspace and all), a
+keep un-lands. It's a true global undo over the underlying repo, not a
+best-effort compensation.
+
+One caveat worth knowing: undoing a `keep` or a `drop` restores the *work*
+(the take's change reappears in the repo) but not the bookkeeping row — the
+id and intent text live only in compositor's store, and the pruned record
+isn't resurrected. The change sits as a visible head in the repo; start a
+new take from it if you want to keep pulling that thread. For toggles,
+stacks, and absorbs, undo is total.
+
+`comp undo <op-id>` reaches further back (op ids come from `jj op log`, one
+of the few times the substrate peeks through — see [@sec-under-the-hood]).
+
+## The daemon takes care of itself
+
+Everything above talks to a small daemon (tmux window `daemon`). You never
+manage it: **any `comp` command starts it if it's down** and retries. On
+every boot it *reconciles* — rereads the actual repo, tmux, and workspaces,
+and repairs its records to match reality. Kill it with `kill -9`
+mid-operation, reboot the machine, even sabotage the repo behind its back;
+the next `comp ls` tells the truth. The one manual case: a *wedged* daemon
+(window alive but unresponsive) — `tmux -L compositor kill-server` and the
+next command respawns everything, reconciled.

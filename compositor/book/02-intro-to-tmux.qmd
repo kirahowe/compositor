@@ -1,0 +1,211 @@
+# An intro to tmux {#sec-tmux}
+
+Compositor keeps everything it runs — the daemon, your dev server, the
+status pane, and one window per agent — inside a tmux session. You don't
+need to become a tmux person to use it. You need maybe eight keystrokes and
+one concept. This chapter covers those from zero, then offers (strictly
+optionally) a configuration that might feel comfortable if you live in vim.
+
+If you already use tmux daily, skim @sec-tmux-sockets — the part about
+sockets is the only compositor-specific bit — and move on.
+
+## What tmux is
+
+tmux is a *terminal multiplexer*. The name undersells it. The useful mental
+model is:
+
+- A **tmux server** runs in the background and hosts terminals. The
+  programs inside them keep running whether or not you're looking.
+- Your actual terminal app (Ghostty, iTerm, kitty, Terminal.app, whatever
+  you like) becomes a **client**: it *attaches* to the server and views what's
+  there. Detach, close your terminal, reboot your laptop's terminal app —
+  the programs inside tmux don't notice.
+- Inside the server, terminals are organized as **sessions** → **windows** →
+  **panes**. A session is a workspace; a window is like a tab within it; a
+  pane is a split within a window.
+
+```
+tmux server
+└── session "compositor"
+    ├── window: daemon      ← one full-screen terminal
+    ├── window: dev         ← another
+    ├── window: ui
+    ├── window: s1          ← an agent
+    └── window: s2          ← another agent, maybe split into panes
+```
+
+This is exactly why compositor uses it: each agent gets a real terminal that
+survives crashes and disconnects, you view them all through your own
+terminal app, and compositor never has to render a single character itself.
+
+## The prefix key
+
+tmux is controlled from the keyboard, but it can't just steal every
+keystroke — the programs inside need them. So every tmux command starts with
+a **prefix**: by default **Ctrl-b**. You press the prefix, release it, then
+press one more key.
+
+The notation `C-b w` means: hold Ctrl, press b, release both, press w.
+
+That's the one concept. Everything else is a lookup table.
+
+## The eight gestures you need
+
+Compositor creates and destroys windows for you, so your day-to-day is
+almost entirely *moving around* and *reading scrollback*:
+
+| Keys | What it does |
+|---|---|
+| `C-b w` | **Window chooser** — an interactive list of every window; arrows + Enter to jump. The friendliest way to move around. |
+| `C-b n` / `C-b p` | Next / previous window |
+| `C-b 0`…`C-b 9` | Jump to window by number |
+| `C-b l` | Toggle between the two windows you use most — great for bouncing between an agent and the `ui` pane |
+| `C-b [` | **Scroll mode** — arrows/PgUp to read history; press `q` to return to live output |
+| `C-b d` | **Detach** — leave everything running and get your terminal back |
+| `C-b z` | Zoom the current pane to full window (and back) |
+| `C-b ?` | List every binding, if you're ever lost |
+
+And from your shell, the two commands that matter:
+
+```bash
+tmux -L compositor attach     # step into compositor's world
+# ... C-b d to step back out
+```
+
+Detaching is not quitting. The agents keep working, the dev server keeps
+serving. Attaching again puts you back exactly where you were. This
+asymmetry — cheap to leave, cheap to return — is the tmux habit worth
+building first.
+
+::: {.callout-tip}
+## You rarely need panes, but they're nice
+
+Compositor organizes everything as *windows*, so pane management is
+optional. Still, splitting is handy — an agent on the left, its log on the
+right. The defaults: `C-b %` splits side-by-side, `C-b "` splits
+top-and-bottom, `C-b` + arrow keys move between panes, and `C-b x` closes
+one. The suggested config below makes all of this friendlier.
+:::
+
+## Sockets, or: why `-L compositor` {#sec-tmux-sockets}
+
+You may have noticed the `-L compositor` in the attach command. A tmux
+server is identified by a *socket*. Plain `tmux` talks to the default
+socket; `tmux -L compositor` talks to a completely separate server named
+`compositor`.
+
+Compositor runs on its own socket for two reasons:
+
+- If you already use tmux for your own work, compositor never collides with
+  it — different server, different sessions, different everything.
+- It prevents accidental tmux-inside-tmux confusion when compositor spawns
+  windows.
+
+The practical consequence: **every tmux command aimed at compositor's world
+needs the `-L compositor` flag.** `tmux attach` will say there's nothing to
+attach to (or attach to your own unrelated tmux); `tmux -L compositor
+attach` is the one you want. A shell alias earns its keep here:
+
+```bash
+alias tc='tmux -L compositor'
+# then:  tc attach
+```
+
+::: {.callout-warning}
+## If you're already inside tmux
+
+Attaching to compositor's server from a shell that's already inside your own
+tmux gives you tmux-in-tmux: the outer server eats your prefix. It works —
+press the prefix twice (`C-b C-b w`) to reach the inner server — but it's
+nobody's favorite. The comfortable move is to attach from a fresh terminal
+tab that isn't in tmux at all.
+:::
+
+## Your config comes with you
+
+tmux reads `~/.tmux.conf` whenever a new server starts — *any* server,
+including the one compositor creates. So your colors, bindings, and habits
+apply inside compositor's session automatically. There is no separate
+compositor tmux config to maintain.
+
+(If you edit `~/.tmux.conf` while compositor's server is already running,
+apply it with `tmux -L compositor source-file ~/.tmux.conf` — servers only
+read the file on startup.)
+
+## A suggested config, if vim is home {#sec-tmux-config}
+
+tmux out of the box is perfectly usable, and if this is your first day with
+it, feel free to skip this section entirely and come back later. But the
+default bindings for moving between panes (`C-b` + arrow keys) send a lot of
+people's hands off the home row, and if you're a vim user the following will
+feel like it was already yours. It's adapted from
+[thoughtbot's tmux.conf](https://github.com/thoughtbot/dotfiles/blob/main/tmux.conf),
+which has been quietly accumulating good taste for years. Take what you
+like, leave the rest:
+
+```conf
+# ~/.tmux.conf
+
+# Truer colors
+set -g default-terminal 'screen-256color'
+
+# Move between panes with prefix + h/j/k/l, like vim splits
+setw -g mode-keys vi
+bind-key h select-pane -L
+bind-key j select-pane -D
+bind-key k select-pane -U
+bind-key l select-pane -R
+
+# Cycle windows with prefix + Ctrl-h / Ctrl-l
+# (-r makes them repeatable: C-b C-l C-l C-l walks three windows right)
+bind-key -r C-h select-window -t :-
+bind-key -r C-l select-window -t :+
+
+# Splits that look like what they do, opening in the current pane's directory
+bind-key | split-window -h -c '#{pane_current_path}'
+bind-key - split-window -v -c '#{pane_current_path}'
+
+# Number windows and panes from 1 — matches keyboard order
+set -g base-index 1
+set-window-option -g pane-base-index 1
+
+# Renumber the rest when a window closes, so numbers stay dense
+set -g renumber-windows on
+
+# A quieter status bar: soften the default green, drop the clutter
+set -g status-style bg='#666666',fg='#aaaaaa'
+set -g status-left ''
+set -g status-right ''
+
+# Keep more scrollback (agents are chatty)
+set -g history-limit 10000
+
+# C-z would suspend the tmux client itself — rarely what anyone wants
+unbind-key C-z
+```
+
+A few notes on living with it:
+
+- `setw -g mode-keys vi` also makes **scroll mode** vi-flavored: `C-b [`
+  then `j`/`k`/`C-u`/`C-d` to move, `/` to search, `q` to leave. Reading an
+  agent's transcript starts to feel like reading a buffer.
+- The `C-h`/`C-l` window cycling is the binding you'll use most with
+  compositor, since agents live one-per-window.
+- `base-index 1` means window numbers start at 1, so *the numbers you see
+  may not match a colleague's*. This book refers to compositor's windows by
+  name (`daemon`, `dev`, `ui`, `s1`…) partly for this reason — `C-b w` shows
+  names, and names never lie.
+- Some people go further and rebind the prefix itself (`C-s` and `C-a` are
+  the popular choices — thoughtbot's config adds `C-s` as a *second*
+  prefix). If `C-b` bothers your left hand, that's the next experiment to
+  run; the book sticks with `C-b` in its notation.
+
+None of this is required. Compositor works identically with a virgin tmux —
+the config just shortens the distance between intent and motion, which is
+rather the theme of the whole tool.
+
+## Where to learn more
+
+`man tmux` is genuinely good once you know the session/window/pane
+vocabulary, and `C-b ?` inside a session lists every live binding. That plus
+the eight gestures above covers everything this book asks of you.

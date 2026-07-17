@@ -1,0 +1,322 @@
+# Your first project {#sec-first-project}
+
+Time to point compositor at something real. This chapter walks the full arc
+once: initialize a project, watch what init sets up, spawn a take, judge it
+in the running app, keep it, and — because trust is earned — tear the whole
+thing down again with `comp destroy`.
+
+## Picking a project
+
+Any project works if it has:
+
+- **A git repository** with the branch you develop against checked out.
+  Compositor detects your trunk from the current branch — it never assumes
+  `main`.
+- **A dev server command**, ideally with hot reload. Vite, Next, Rails,
+  a `bb dev` task — anything that serves the app and picks up file changes.
+  Hot reload is what makes the stage feel alive; without it you'll be
+  refreshing the browser manually (which works, but dims the magic).
+- **Your agent CLI installed** and already logged in. First-run onboarding
+  screens inside an agent window are the most common first-day stumble, so
+  run `claude` (or `codex`) once by hand in the project first if you never
+  have.
+
+A modest web app is the ideal first candidate. Commit or stash anything
+precious first — not because init is destructive (it isn't, and it asks
+first), but because you'll relax more, and relaxed is the right way to meet
+a new tool.
+
+## What init is going to do
+
+`comp init` is deliberately talkative. Before touching anything it:
+
+1. **Detects** your trunk (the currently checked-out branch) and your dev
+   command (it sniffs `package.json` for a `dev` script, `bb.edn` for a
+   `dev` task, a justfile for a `dev` recipe, or a Makefile for a `dev`
+   target).
+2. **Interviews** you — three questions, with the detected values as
+   defaults — if this project has no compositor config yet.
+3. **Prints the full plan** of what it will create and asks you to confirm.
+4. **Preflights** every command — is `jj` on PATH, does tmux exist, is the
+   trunk branch real, do the dev-server and agent binaries resolve through
+   your login shell — *before* anything is mutated.
+
+Only then does it act. And everything it creates is inventoried so that
+`comp destroy` can invert it exactly.
+
+## Running it
+
+```bash
+cd ~/code/my-app
+comp init
+```
+
+The interview, with a typical exchange (your detected defaults will differ):
+
+```
+No compositor config yet — three questions (Enter accepts the default):
+
+trunk — the branch takes land on [main]: ⏎
+  (detected: package.json has scripts.dev → npm run dev)
+dev server command (runs in the composite workspace) [npm run dev]: ⏎
+  Agent commands run non-interactively through your login shell:
+  PATH and exported env apply, but aliases/functions from .zshrc do not.
+  Prefix env vars instead, e.g.  CLAUDE_CONFIG_DIR=$HOME/.claude-kira claude {prompt}
+agent command ({prompt} = the take's intent) [claude {prompt}]: ⏎
+```
+
+::: {.callout-important}
+## The login-shell caveat, up front
+
+Everything compositor spawns — agents, the dev server, warmup commands —
+runs *non-interactively* through your login shell. Your PATH and exported
+environment apply; **aliases and shell functions from `.zshrc` do not**
+(those are interactive-only, in every shell, by design).
+
+If your agent setup depends on an alias — say `alias claude='CLAUDE_CONFIG_DIR=~/.claude-work claude'`
+— inline the environment in the agent command instead:
+
+```
+CLAUDE_CONFIG_DIR=$HOME/.claude-work claude {prompt}
+```
+
+The `{prompt}` placeholder is where compositor passes the take's intent,
+properly quoted, as a command-line argument.
+:::
+
+Then the plan and confirmation:
+
+```
+comp init will:
+  • convert /Users/you/code/my-app into a colocated jj repo (creates .jj/; git keeps working;
+     jj will snapshot your working copy; undo: comp destroy --full)
+  • write revset-aliases."immutable_heads()" to .jj/repo/config.toml (protects trunk)
+  • create a merge commit (the composite) + a dev workspace + per-take workspaces
+     under ~/.local/state/compositor/2b3f…
+  • start tmux -L compositor: daemon, dev server (npm run dev), status pane, one window per agent
+  • config lives at ~/.local/state/compositor/2b3f…/config.edn  (comp config edit)
+  trunk: main   agent: claude {prompt}
+
+Proceed? [y/N]: y
+✓ Initialized. Daemon, dev server and status pane are running in tmux -L compositor.
+  Attach:  tmux -L compositor attach    (the 'ui' window is the cockpit)
+  Undo:    comp destroy    (comp destroy --full also de-colocates)
+```
+
+Note where state lives: **outside your repo**, in a per-project directory
+under `~/.local/state/compositor/`. Your repository gains exactly one thing
+(`.jj/`) and your working tree gains nothing.
+
+After spawning the windows, init waits a couple of seconds and checks that
+none of them died on arrival. If, say, your dev command exits immediately,
+init tells you — with the window's actual output echoed back — instead of
+leaving a silent gap:
+
+```
+✗ the 'dev' window died as soon as it started. Its output:
+    sh: vite: command not found
+  Fix the command in ~/.local/state/compositor/2b3f…/config.edn (comp config edit),
+  then re-run comp init.
+```
+
+Re-running `comp init` after fixing is always safe — on an
+already-initialized project it means "ensure everything is up", not
+"re-create".
+
+## Look around
+
+```bash
+tmux -L compositor attach
+```
+
+(From a terminal that isn't already inside tmux, ideally — see
+[@sec-tmux-sockets].) Use `C-b w` to see the three windows init created:
+
+- **`daemon`** — compositor's background process. You'll rarely look at it;
+  its log also goes to a file (see [@sec-first-logs]).
+- **`dev`** — your dev server, running in the *composite* workspace. This
+  terminal's output is the usual dev-server chatter; the app it serves is
+  the stage.
+- **`ui`** — the status pane. Right now it says
+  `(no takes yet — press n to start one)`.
+
+Detach (`C-b d`) whenever you like; everything keeps running. And if you'd
+rather have the status pane in your own terminal instead of inside tmux,
+`comp ui` runs the same pane anywhere.
+
+## Adjust the config while you're here
+
+Two settings are worth visiting before the first take. Open the config:
+
+```bash
+comp config edit    # opens config.edn in $EDITOR
+```
+
+You'll find something like:
+
+```clojure
+{:trunk           "main"
+ :dev-server-cmd  "npm run dev"
+ :agent-cmd       "claude {prompt}"
+ :warmup-cmd      nil
+ :open-app-cmd    "open http://localhost:3000"
+ :mux             "tmux -L compositor"
+ :exclusive-globs ["**/migrations/**"
+                   "**/package-lock.json" "**/pnpm-lock.yaml" "**/yarn.lock"
+                   "**/Cargo.lock" "**/poetry.lock" "**/deps.edn"]
+ :db-snapshot-cmd nil
+ :db-restore-cmd  nil
+ :agent-done-hook "none"}
+```
+
+**`:open-app-cmd`** — make the URL match your dev server's actual port, so
+`comp app` opens the stage in your browser. (On Linux, `xdg-open` instead of
+`open`.)
+
+**`:warmup-cmd`** — the important one. Each take's agent gets a *fresh
+checkout* of your project in its own workspace: no `node_modules`, no
+`.env`, nothing ignored by git. A warmup command runs in every new workspace
+before the agent starts:
+
+```clojure
+:warmup-cmd "npm ci"
+;; or faster, if your project allows it — link the dep tree instead of rebuilding it:
+:warmup-cmd "ln -s ~/code/my-app/node_modules node_modules && cp ~/code/my-app/.env .env"
+```
+
+Skipping warmup on a Node project means every agent's type-checker and test
+runner is broken from the start. This is the single most common cause of a
+disappointing first take, so spend the minute now. Edits to the config are
+picked up from disk; there's nothing to restart.
+
+## The first take
+
+From the `ui` window press `n` and type an intent, or from any shell:
+
+```bash
+comp new "add a dark mode toggle to the site header"
+```
+
+What happens, in order: compositor creates a workspace off clean trunk for
+the take, runs your warmup command in it, opens a tmux window named `s1`
+running your real agent with that intent as its prompt, and applies the take
+to the composite. The status pane's list gains a row:
+
+```
+  id  state        on? change        intent
+> 1   running      ▣   xqrnzxlrtkrp  add a dark mode toggle to the site header
+```
+
+Open the stage and watch:
+
+```bash
+comp app
+```
+
+As the agent edits files, compositor snapshots its workspace (about half a
+second after each burst of changes), folds the result into the composite,
+and your dev server's hot reload does the rest. The toggle will materialize
+in your browser while the agent works. This is the loop the whole tool
+exists for.
+
+Meanwhile the agent itself is in window `s1` — switch over (`C-b w`) any
+time to watch it think, answer a permission prompt, or read its transcript.
+
+::: {.callout-note}
+## If nothing happens for a while
+
+A take whose agent produces no file changes for 90 seconds gets a badge in
+`comp ls` and the status pane: *"no file changes yet — check the agent in
+its window (s1)"*. Nine times out of ten the agent is sitting on a login or
+onboarding screen. Go to its window and deal with it there; the badge clears
+on its first real edit.
+:::
+
+## Judge it, shape it, keep it
+
+Now review — which, in compositor, means *use the app*. Click the toggle.
+Check the header in both modes. Resize the window.
+
+Not quite right? Tell the agent, either by typing directly in its window or
+from outside:
+
+```bash
+comp send 1 "the toggle looks cramped on mobile — give it more touch area"
+```
+
+The take is still applied while the agent responds, so the fix appears under
+your cursor as it lands. This tight loop — feedback in the agent's own
+conversation, result in the live app — *is* the review. There's no diff
+ceremony waiting at the end. (A diff escape hatch exists if you're curious
+what changed, but you shouldn't need it to decide.)
+
+Toggle it off and on once to see exactly what the take contributes:
+
+```bash
+comp toggle 1    # header snaps back to light-only
+comp toggle 1    # toggle returns
+```
+
+When it feels right:
+
+```bash
+comp keep 1
+```
+
+The app doesn't change — you were already looking at the composite with
+take 1 applied. What changed is permanence: the take is now part of what's
+live. Its agent window closes, its workspace is cleaned away, and the row
+leaves the list. In git terms (for your teammates, CI, and your own push):
+trunk now has a normal commit with your intent as its message.
+
+```bash
+git log --oneline -1 main   # there it is
+git push origin main        # ships like any other commit
+```
+
+If instead the take never got there: `comp drop 1` abandons it, and the app
+snaps back. Nothing lands unless you keep it. And either way, `comp undo`
+takes back the last compositor command if you have second thoughts
+([@sec-everyday] covers undo's one caveat).
+
+## Tearing it down
+
+When the session's over — or any time you want out — destroy inverts init:
+
+```bash
+$ comp destroy
+comp destroy will:
+  • kill the tmux -L compositor server (daemon, dev server, ui, agent windows)
+  • forget + delete 0 session workspace(s) and the dev workspace
+  • abandon the composite and 0 session commit(s)
+  • delete ~/.local/state/compositor/2b3f…
+  (keeping .jj/ — jj op log can still restore what's abandoned; --full removes it)
+  Landed work (everything comp keep put on trunk) is not touched.
+
+Proceed? [y/N]:
+```
+
+Read the inventory it prints: takes with unlanded changes are called out by
+name so nothing disappears silently, and **kept work is trunk history —
+destroy never touches it**. Plain `destroy` leaves `.jj/` behind, which
+means jj's operation log can still resurrect anything abandoned;
+`comp destroy --full` removes that too, returning the repo byte-for-byte to
+its pre-init state.
+
+Init and destroy being exact inverses is the safety property that makes
+experimenting cheap. Use it freely while you're learning.
+
+## Where things land when they go wrong {#sec-first-logs}
+
+Every window compositor spawns has its output captured to a log file, so a
+crashed dev server or a misbehaving agent always leaves a trail:
+
+```bash
+comp config           # first line printed is the config path — logs live next to it
+ls ~/.local/state/compositor/<hash>/logs/
+# daemon.log  dev.log  ui.log  s1.log ...
+```
+
+[@sec-reference] has the full troubleshooting table; the short version for
+day one is: *stalled agent → its window; dead window → its log; anything
+confusing → `comp ls` tells the truth after any crash or restart.*

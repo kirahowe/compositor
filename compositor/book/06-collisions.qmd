@@ -1,0 +1,196 @@
+# When takes collide {#sec-collisions}
+
+Run enough concurrent takes and eventually two of them will edit the same
+lines. In most tools this is where the sirens start. In compositor a
+collision is a **product decision that belongs to you**, surfaced calmly,
+with three good answers. This chapter is about recognizing the moment and
+picking the right answer.
+
+## What a collision looks like
+
+Take 1 restyled the header. Take 3, asked to "unify the button styles,"
+edited some of the same CSS. The moment both are applied and overlapping:
+
+- **The app does not break.** The stage keeps the last good composite —
+  your dev server never sees a file with conflict markers in it. You keep
+  clicking around; the app is merely a few seconds behind on those two
+  takes.
+- Both rows show it, in `comp ls` and the status pane, and the pane names
+  the files:
+
+```
+compositor   ● daemon
+
+  id  state         on? change        intent
+  1   needs-rebase  ▣   xqrnzxlrtkrp  restyle the header
+  2   running       ▣   yotpstloxupq  make the footer sticky
+> 3   needs-rebase  ▣   wmzkqnrsvtwp  unify the button styles
+
+⚠ composite conflicted: src/styles/buttons.css (s1,s3) — stack (s) or send the take back
+```
+
+(`comp status` exposes the same thing as data: a `:collisions` map of
+file → take ids.)
+
+Take 2 is untouched by any of this — collisions are pairwise facts about
+overlapping edits, not a global alarm state.
+
+::: {.callout-note}
+## Why nothing exploded
+
+The substrate stores a conflict as *data inside a commit*, not as a failed
+operation. The composite still exists, compositor can see exactly which
+files conflict, and everything stays undoable. Compositor's one hard rule
+on top: a conflicted composite is never written to the dev server's
+workspace, and a conflicted take can never be kept. Markers stay out of
+your build, always. ([@sec-under-the-hood] has the fuller story.)
+:::
+
+## Your three moves
+
+### Stack — "B should build on A"
+
+Usually the collision means the takes are *related*: the button restyle
+should be done on top of the new header, not against it. Stacking
+re-parents one take onto another:
+
+```bash
+comp stack 3 1     # re-parent take 3 onto take 1
+```
+
+(Or in the status pane: select take 3, press `s`, then press `1`.)
+
+Take 3 now *builds on* take 1's work instead of fighting it, and both stay
+on stage. If the re-parenting resolves cleanly, you're done — badges clear,
+the composite catches up, carry on.
+
+Often, though, the overlap needs real judgment, which is to say: an agent.
+Compositor anticipates this. After a stack, the conflicted files — markers
+and all — are materialized *in take 3's workspace*, where its agent already
+has full context. Hand the decision to it:
+
+```bash
+comp send 3 "the header restyle landed under you — resolve the conflict markers in buttons.css, keep both behaviors"
+```
+
+The agent edits, the daemon snapshots, the composite goes clean, the badges
+disappear, and the stage catches up with both takes composited. You
+adjudicated a merge conflict without ever looking at a marker.
+
+Stacking has one lasting consequence: **take 3 now depends on take 1**, so
+keep them in order — keep 1 first, then 3. (Try it the other way and the
+keep gate stops you, since take 3 alone conflicts with what's live.) Drop
+take 1 later and take 3 will need attention again. Stack expresses a real
+dependency; use it when the dependency is real.
+
+### Pick one — "they're alternatives"
+
+Sometimes two takes collide because they're two answers to the same
+question — you asked for the same fix two ways to compare. No resolution
+needed; just take one off stage:
+
+```bash
+comp toggle 3
+```
+
+The collision evaporates (it only exists between *applied* takes), the
+composite goes clean, and take 3 keeps working off stage. Bring it back
+later to compare again; drop the loser when you've chosen.
+
+### Send it back — "B should redo its work"
+
+If the takes aren't related and aren't alternatives — take 3 just made an
+unfortunate incidental edit — tell its agent to take a different path:
+
+```bash
+comp send 3 "don't touch buttons.css — the header take owns it; scope your changes to the search page styles"
+```
+
+The agent reworks, the overlap disappears, no stacking, no dependency.
+
+There is no fourth move. No merge tool opens, no markers are shown to you,
+no resolution editor exists. If you're ever tempted to go spelunking in the
+workspaces to resolve things by hand — that's the tool telling you one of
+the three moves above fits better than you think.
+
+## The keep gate
+
+The same protection applies at landing time. If a take conflicts with
+what's live at the moment you try to keep it (say, someone else's work
+landed on trunk while it was in flight):
+
+```bash
+$ comp keep 3
+✗ This take collides with what's live — send it back to its agent first.
+```
+
+Nothing happened; the take is still on stage. Send the conflict back to its
+agent (rebase-then-resolve, same as stacking), then keep. Trunk only ever
+receives clean, resolved work.
+
+## Exclusive takes: migrations and lockfiles {#sec-exclusive}
+
+There's a second, sneakier kind of collision: **runtime state**. Version
+control composes *files*; it does not compose your dev database. If take 2
+runs a schema migration, toggling take 2 off does not un-migrate the
+database under the other takes.
+
+Compositor's policy is deliberately blunt. A take whose changes touch a
+path matching `:exclusive-globs` — by default migration directories and
+dependency lockfiles:
+
+```clojure
+:exclusive-globs ["**/migrations/**"
+                  "**/package-lock.json" "**/pnpm-lock.yaml" "**/yarn.lock"
+                  "**/Cargo.lock" "**/poetry.lock" "**/deps.edn"]
+```
+
+— is marked **exclusive** (a `⚑ exclusive` flag on its row), and an
+exclusive take only goes on stage *alone*: applying it unapplies everything
+else, and applying anything else unapplies it.
+
+(Lockfiles, because two takes that each ran `npm install` produce lockfiles
+that conflict forever after — a migration in disguise.)
+
+Exclusivity is re-derived on every snapshot, so a take usually *becomes*
+exclusive mid-flight — the moment its agent adds a migration. When that
+happens while other takes are on stage, compositor steps the newcomer down
+rather than yank your other takes out from under you, and says so on its
+row:
+
+```
+2  running  ☐  yotpstloxupq  add a bookmarks table   ⚠ became exclusive (migration/lockfile) — apply it alone: comp toggle 2
+```
+
+Review it solo when you're ready: `comp toggle 2` puts it on stage by
+itself; toggle it off and your other takes return.
+
+### Guarding the database
+
+For the migration case specifically, two config hooks bracket an exclusive
+take's time on stage:
+
+```clojure
+;; SQLite:
+:db-snapshot-cmd "cp dev.db dev.db.comp-backup"
+:db-restore-cmd  "cp dev.db.comp-backup dev.db"
+
+;; Postgres:
+:db-snapshot-cmd "pg_dump -Fc myapp_dev > /tmp/comp-snap.dump"
+:db-restore-cmd  "pg_restore -c -d myapp_dev /tmp/comp-snap.dump"
+```
+
+Snapshot runs when the exclusive take steps on stage, restore when it steps
+off — so trying on a migration doesn't permanently rearrange your dev
+database. The commands are yours (they run in the dev workspace through
+your login shell); compositor just runs them at the right moments,
+best-effort. With no hooks configured, exclusivity still isolates the take —
+you just handle database cleanup yourself.
+
+## The rhythm
+
+Collisions stop being events once you've handled a few. The steady-state
+loop looks like: badges appear on two rows → glance at the banner to see
+what overlapped → stack if related, toggle if alternatives, send back if
+accidental → an agent does any actual marker-resolving → badges clear.
+Thirty seconds, no diffs, and the app never went down.

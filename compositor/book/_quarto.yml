@@ -1,0 +1,35 @@
+project:
+  type: book
+  output-dir: ../public
+
+book:
+  title: "Compositor"
+  subtitle: "Many agents, one running app — a field guide"
+  date: today
+  chapters:
+    - index.qmd
+    - part: "Orientation"
+      chapters:
+        - 01-the-idea.qmd
+        - 02-intro-to-tmux.qmd
+    - part: "Hands on"
+      chapters:
+        - 03-setup.qmd
+        - 04-first-project.qmd
+        - 05-everyday-flow.qmd
+        - 06-collisions.qmd
+    - part: "Looking deeper"
+      chapters:
+        - 07-under-the-hood.qmd
+        - 08-reference.qmd
+
+format:
+  html:
+    theme:
+      light: [flatly]
+      dark: [darkly]
+    toc: true
+    toc-depth: 3
+    number-depth: 2
+    code-copy: true
+    code-overflow: wrap

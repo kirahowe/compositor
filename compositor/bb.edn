@@ -56,4 +56,10 @@
 
   gen-script  {:doc  "Emit the standalone ./compositor uberscript"
                :task (shell "bb" "-e"
-                            "(require '[compositor.gen-script :as g]) (g/-main)")}}}
+                            "(require '[compositor.gen-script :as g]) (g/-main)")}
+
+  book        {:doc  "Render the book (Quarto) into public/"
+               :task (shell "quarto" "render" "book")}
+
+  book-preview {:doc  "Serve the book locally with hot reload (Quarto preview)"
+                :task (shell "quarto" "preview" "book")}}}

@@ -1,0 +1,122 @@
+# Getting set up {#sec-setup}
+
+Compositor itself is small; most of the setup is making sure the programs it
+orchestrates are present. Everything here is a one-time cost.
+
+## What you need
+
+| Tool | Version | Why |
+|---|---|---|
+| [babashka](https://babashka.org) (`bb`) | ≥ 1.12.218 | Compositor is a babashka program. The version floor matters: it's what makes the status pane's terminal UI work on bb's bundled JLine3. |
+| [jujutsu](https://github.com/jj-vcs/jj) (`jj`) | ≥ 0.43 | The version-control substrate. You install it; compositor drives it; you never type `jj` yourself. |
+| `tmux` | ≥ 3.4 | Hosts every terminal compositor spawns ([@sec-tmux]). |
+| Your agent CLI | — | `claude`, `codex`, or anything that accepts a prompt on its command line. |
+| A project with a dev server | — | Ideally one with hot reload (Vite, Next, Rails, shadow-cljs…). This is the stage. |
+
+On macOS or Linux with Homebrew:
+
+```bash
+brew install borkdude/brew/babashka   # or upgrade: brew upgrade borkdude/brew/babashka
+brew install jj
+brew install tmux
+```
+
+Then verify the versions that have floors:
+
+```bash
+$ bb --version
+babashka v1.12.218      # ≥ 1.12.218
+$ jj --version
+jj 0.43.0               # ≥ 0.43
+$ tmux -V
+tmux 3.6a               # ≥ 3.4
+```
+
+(No Homebrew? babashka has a one-line installer script — see
+[babashka.org](https://babashka.org) — and jj and tmux are in every major
+package manager.)
+
+::: {.callout-note}
+## jj won't touch your git workflow
+
+Installing jj changes nothing about your repositories. When you later run
+`comp init` in a project, compositor sets jj up *alongside* git in that one
+repo (a "colocated" repo — real git objects, fully understood by git,
+GitHub, and CI). `comp destroy --full` reverses even that. Details in
+[@sec-under-the-hood].
+:::
+
+## Getting compositor
+
+Clone the repository wherever you keep tools:
+
+```bash
+git clone <compositor-repo-url> ~/code/tools/compositor
+```
+
+Now pick one of three ways to get a `comp` command. They all run the same
+code; this is purely about ergonomics.
+
+### Option 1: a shell alias (simplest)
+
+`bb` can run compositor from its source checkout from any directory:
+
+```bash
+# in your ~/.zshrc or ~/.bashrc
+alias comp='bb --config ~/code/tools/compositor/bb.edn comp'
+```
+
+Cheap, obvious, and `git pull` in the checkout is your upgrade path.
+
+### Option 2: bbin
+
+[bbin](https://github.com/babashka/bbin) is babashka's script installer.
+Pointed at the checkout, it installs a real `comp` executable on your PATH:
+
+```bash
+bbin install ~/code/tools/compositor
+```
+
+### Option 3: the standalone uberscript
+
+The repo ships a self-contained script (regenerate it any time with
+`bb gen-script` from the checkout) that inlines every dependency. Copy it
+anywhere on your PATH:
+
+```bash
+cp ~/code/tools/compositor/compositor ~/.local/bin/comp
+chmod +x ~/.local/bin/comp
+```
+
+It still needs `bb` installed — it's a babashka script, not a binary — but
+nothing else.
+
+### Verify
+
+From any directory:
+
+```bash
+$ comp
+usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>
+```
+
+If you see the usage line, you're done here.
+
+## Optional: run compositor's own tests
+
+If you want evidence before pointing this at a repo you care about, the
+checkout has a test ladder that exercises everything short of a live agent —
+including a full end-to-end run with a real daemon, real tmux, a real dev
+server, and scripted fake agents:
+
+```bash
+cd ~/code/tools/compositor
+bb test          # unit tests, no external deps
+bb e2e           # the full live loop (needs jj, tmux, python3, curl)
+bb destroy-test  # proves init ↔ destroy symmetry
+```
+
+The e2e-style suites are hermetic — they use their own tmux socket and their
+own state directory, and clean up after themselves. Watching `bb e2e` pass
+is also a decent way to see the architecture in motion before you read
+[@sec-under-the-hood].

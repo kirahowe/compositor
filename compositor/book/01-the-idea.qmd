@@ -1,0 +1,158 @@
+# What compositor is {#sec-the-idea}
+
+## The problem
+
+Coding agents got good enough that the bottleneck moved. Starting three
+agents on three different tasks is trivial. *Living with* three agents is
+not:
+
+- Each one wants its own checkout, its own dev server, its own port.
+- To evaluate any one of them, you context-switch: check out a branch, start
+  a server, poke around, switch back. The other two are frozen out of view
+  while you do.
+- The standard review gesture — reading a diff — tells you whether the code
+  is plausible, not whether the *product* is right. "Is the spacing off?"
+  "Does dark mode flash on load?" Diffs are the wrong instrument for those
+  questions.
+- And if two agents share one working tree instead, they read each other's
+  half-finished work and quietly build on it. Now nothing can be accepted or
+  rejected independently.
+
+Compositor's answer is to separate two concerns that worktrees and branches
+have always forced together:
+
+> **Isolation for writing, composition for feeling.**
+
+Agents write in complete isolation — each in its own workspace, branched off
+clean trunk, never seeing another agent's work. But *you* see everything at
+once, live, in one running app, because "does this feel right" is a judgment
+about the whole product, not about one diff.
+
+## The mental model
+
+Five ideas, and the whole tool follows from them:
+
+The stage
+: The running app. One dev server, hot reload, always up. This is where you
+  live.
+
+A take
+: One conversation with one agent about one desired change. A take has an
+  intent (the prompt you typed), an agent working on it, and a state. If you
+  prefer the tool's other word for it, a *session* — the two are used
+  interchangeably.
+
+Applied / not applied
+: Every take is either **on stage** or not. The stage always shows
+  *what's live + every applied take*, composited together. Toggling a take
+  changes the running app under your cursor, in about a second.
+
+Keep
+: Accepting a take. It lands on trunk — becomes part of "what's live" — and
+  its agent and workspace are cleaned away. Crucially, **keeping a take does
+  not visibly change the app**. You were already looking at the composite
+  with that take applied; keep just makes it permanent. Accept is a visual
+  no-op, and that's by design: you are confirming what is already in the
+  room with you.
+
+Drop
+: Rejecting a take. It's unapplied, abandoned, and the app snaps back to
+  life without it.
+
+The review gesture, then, is: play with the app. Toggle a take off and on to
+see exactly what it contributes. Type feedback directly into its agent's
+window and watch the app change as the agent responds. When it feels right,
+keep it.
+
+## What that looks like
+
+```
+compositor   ● daemon
+
+  id  state        on? change        intent
+  1   running      ▣   xqrnzxlrtkrp  add a dark mode toggle
+> 2   running      ▣   yotpstloxupq  make the footer sticky
+
+↑/↓ select · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit
+```
+
+That's the **status pane** — compositor's only GUI, a small list you drive
+with single keys. Both takes above are applied (`▣`), so the running app
+currently has a dark-mode toggle *and* a sticky footer. Press `t` on take 2
+and the footer un-sticks in the live app. Press `K` on take 1 and dark mode
+is part of the product now.
+
+Everything the pane does also exists as a CLI:
+
+```bash
+comp new "add a dark mode toggle"   # spawn a take, agent starts working
+comp ls                             # list takes
+comp toggle 2                       # on/off stage — the app changes live
+comp keep 1                         # land it
+comp drop 3                         # abandon it
+comp undo                           # take back the last command
+```
+
+## Where the work actually lives
+
+Under the hood there is a commit graph, maintained for you:
+
+```
+                        ┌── take 1 ──┐
+  what's live ──────────┼── take 2 ──┼── [COMPOSITE] ── [SCRATCH] ← the dev server runs here
+                        └── take 3 ──┘
+                         (each take in its
+                          own workspace)
+```
+
+Each take is one commit in its own isolated workspace, branched off clean
+trunk. The **composite** is a merge commit whose parents are trunk plus every
+*applied* take. The dev server's working directory materializes a child of
+that composite, so hot reload fires whenever any applied take changes.
+
+Two properties of this graph are worth internalizing now:
+
+- **Agents never see the composite.** Each agent's workspace contains its
+  own take and nothing else. Agent B cannot accidentally depend on agent A's
+  half-finished button.
+- **You can hand-edit the live app.** If you tweak a padding value while
+  poking at the stage, `comp absorb` routes that edit back into whichever
+  take owns those lines. More on this in [@sec-everyday].
+
+The machinery that makes this graph cheap to maintain — Jujutsu, a
+git-compatible version control system — is deliberately invisible. Your
+repository remains a normal git repository throughout; teammates, GitHub,
+and CI notice nothing. [@sec-under-the-hood] explains how.
+
+## Vocabulary
+
+Compositor is strict about its own nouns, because the git nouns smuggle in
+the wrong mental model:
+
+| Compositor says | Instead of |
+|---|---|
+| take, change, session | branch |
+| keep | merge, land |
+| applied / on stage | checked out |
+| what's live | main / trunk |
+| drop | delete the branch |
+| (nothing — the conversation is the review) | pull request |
+
+The book uses compositor's vocabulary, with one exception: *trunk* appears
+when discussing configuration and git interop, because that's the name of
+the config key.
+
+## What compositor is not
+
+Knowing the boundaries helps set expectations:
+
+- **Not a git UI.** No staging, no rebase menus, no three-way merge tool. If
+  you find yourself wanting one, something has gone wrong (see
+  [@sec-collisions] for what to do instead).
+- **Not a terminal emulator or a browser.** Compositor renders neither
+  terminal cells nor web pages. Your terminal, your browser, your editor —
+  all untouched. It owns exactly one thing: the composite.
+- **Not a replacement for Claude Code or Codex.** It spawns the *real* agent
+  CLI in a real terminal window. Permission prompts, plan mode, slash
+  commands — all the agent's own UI is right there, unwrapped.
+- **Not multiplayer.** One human, one machine, one dev server.

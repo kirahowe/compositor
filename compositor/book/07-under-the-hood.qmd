@@ -1,0 +1,186 @@
+# Under the hood {#sec-under-the-hood}
+
+Nothing in this chapter is required to use compositor. But the tool makes
+strong promises — nothing lands unless you keep it, everything is one
+command from undone, a kill -9 can't corrupt anything — and promises are
+easier to trust when you can see the mechanism. This is the mechanism.
+
+## Jujutsu in five minutes
+
+Compositor is built on [Jujutsu](https://github.com/jj-vcs/jj) (`jj`), a
+version control system that is *git-compatible* — it stores real git
+objects in a real git repository. `comp init` sets jj up alongside git in
+your repo (a "colocated" repo, the `.jj/` directory). Your git remotes,
+GitHub, CI, and teammates see a completely normal git repo throughout.
+
+Four jj properties carry the entire design. Git has none of them, which is
+why compositor isn't built on git:
+
+1. **The working copy is a commit.** jj automatically snapshots working-copy
+   changes into a real commit — no staging, no `git add`, no "untracked"
+   limbo. This is why *agents never run version-control commands*: they
+   just edit files, and compositor snapshots their workspace. There is no
+   VCS instruction in any agent's prompt, and none is needed.
+
+2. **Change IDs are stable.** Every commit has a *change ID* that survives
+   rewrites, rebases, and amends. A take's change ID is its permanent
+   primary key — that's the `change` column in `comp ls`, and it's how a
+   take stays itself through dozens of snapshots and rebases.
+
+3. **Rewriting a commit automatically rebases its descendants.** When an
+   agent's take is amended by a snapshot, the composite — a descendant —
+   is rebased *by jj itself*. Compositor doesn't orchestrate the update;
+   it observes it. There is no sync engine to have bugs in.
+
+4. **Conflicts are data, not errors.** A rebase that hits a conflict
+   *succeeds*, recording the conflict inside the commit as structured
+   data. Conflicted commits can be further rebased, merged, inspected.
+   This is why a collision in [@sec-collisions] is a calm, queryable state
+   instead of a failed operation holding your repo hostage.
+
+Plus the feature you've already used: the **operation log**. Every jj
+operation — including everything compositor does — is journaled, and any
+previous repo state can be restored wholesale. `comp undo` is
+`jj op restore` wearing a friendlier name.
+
+## The graph, concretely
+
+What compositor actually maintains in your repo:
+
+```
+                        ┌── take 1 (own workspace) ──┐
+  trunk ────────────────┼── take 2 (own workspace) ──┼── MEGAMERGE ── SCRATCH ← dev workspace @
+                        └── take 3 (own workspace) ──┘
+```
+
+- **trunk** — a jj bookmark on your configured branch, kept in sync with
+  the git branch. "What's live." Compositor writes an `immutable_heads`
+  rule into the repo's jj config so that no operation — not even a buggy
+  one — can rewrite landed history.
+- **A take** — exactly one jj change, living in its own *jj workspace* (an
+  extra working directory attached to the same repo, like a git worktree
+  but with jj's semantics). The workspace directories live under
+  compositor's state dir, outside your repo, so agents can't see each
+  other or your checkout.
+- **MEGAMERGE** — a merge commit whose parents are trunk plus every
+  *applied* take. jj supports octopus merges natively, so "the composite"
+  is literally one commit. Toggling a take rebuilds this commit with a
+  different parent set.
+- **SCRATCH** — an empty child of the megamerge, and the actual working
+  copy of the dev workspace. Two reasons it exists: build artifacts and
+  hot-reload junk get snapshotted *here*, where they're harmless, instead
+  of polluting the composite; and your hand-edits from
+  [@sec-everyday] land here, which is exactly where `jj absorb` — the
+  machinery behind `comp absorb` — picks them up and distributes each hunk
+  back to the take whose lines it touches.
+
+Keep, in these terms: rebase the take onto trunk (gated on conflict), move
+the trunk bookmark up to it, rebase every surviving take onto the new
+trunk, rebuild the megamerge. The composite's *content* is byte-identical
+before and after — which is why keep is a visual no-op.
+
+## The daemon
+
+The daemon (tmux window `daemon`, or `comp _daemon` internally) is small,
+and its whole job is a loop:
+
+1. **Watch** every take's workspace (a 250 ms poll of file mtimes; quiet
+   for 500 ms after a change = the agent finished a burst of edits).
+2. **Snapshot** the changed workspace — jj amends the take's commit, and
+   auto-rebases the megamerge (property 3 above).
+3. **Check** the megamerge for conflicts. Clean → materialize it into the
+   dev workspace, and your dev server's own hot reload does the rest.
+   Conflicted → *don't touch the dev workspace* (the app stays on the last
+   good composite) and surface the collision badges instead.
+
+Every mutation — watch-loop snapshots and your CLI commands alike — funnels
+through a single serialized jj queue, so operations never interleave
+mid-rewrite. Commands reach the daemon over a localhost socket; the CLI and
+the status pane are both thin clients of it. `ls` and `status` ask the
+daemon too — there's exactly one source of truth running.
+
+Before each command executes, the daemon records the current jj operation
+id; that's the anchor `comp undo` restores to.
+
+## State: where everything lives
+
+Compositor keeps all of its state **outside your repository**, in a
+per-project directory (keyed by a hash of the repo path):
+
+```
+~/.local/state/compositor/<hash>/      # or $XDG_STATE_HOME/compositor/<hash>
+├── config.edn          # the project config — comp config edit
+├── state.edn           # take records (id, intent, state, applied, …)
+├── daemon.port         # where the daemon is listening
+├── daemon.log          # daemon post-mortems
+├── logs/
+│   ├── daemon.log      # every tmux window's captured output —
+│   ├── dev.log         # the paper trail when a window dies
+│   ├── ui.log
+│   └── s1.log …
+└── ws/
+    ├── dev/            # the dev (composite) workspace — your dev server's cwd
+    └── 1/, 2/, …       # one workspace per take — each agent's cwd
+```
+
+Your repo itself gains only `.jj/`. Delete the state dir and you've deleted
+compositor's memory of the project, not your code — though `comp destroy`
+is the polite way, since it also cleans up the graph and tmux.
+
+## Crash recovery
+
+The daemon assumes it will die at the worst possible moment, so every boot
+starts with **reconcile**: read the actual repo, the actual tmux windows,
+the actual workspace directories, and repair the records to match.
+Half-created takes from a crash mid-`new` are cleaned away; a take whose
+agent window vanished is marked `idle` (with a badge saying so); applied
+flags are recomputed from the megamerge's real parents; deleted workspaces
+are re-materialized; the composite catches up with whatever survived.
+
+Combined with the fact that any `comp` command auto-starts a dead daemon,
+the recovery story is: **there isn't a recovery story you have to perform.**
+`kill -9`, a reboot, even a stray `jj undo` run behind the daemon's back —
+the next command reconciles and `comp ls` tells the truth. This is tested
+by a suite that kills the daemon and actively sabotages the repo between
+commands (`bb recovery`, if you want to watch).
+
+The one exception worth knowing was mentioned in [@sec-everyday]: a wedged
+daemon — window alive, socket dead — needs a manual
+`tmux -L compositor kill-server` before the auto-restart kicks in.
+
+## The trust boundaries
+
+Worth stating as a list, because it's the list that lets you relax:
+
+- **Trunk is immutable** to every operation compositor runs — enforced by
+  jj config in the repo, not by convention.
+- **Nothing reaches trunk except `comp keep`**, and keep is gated on the
+  take being conflict-free against what's live.
+- **Agents see only their own take.** Never the composite, never each
+  other. (And nothing about compositor appears in their prompts — the
+  intent you type is delivered verbatim.)
+- **Every mutation is one `comp undo` from restored**, via the op log.
+- **Destroy's inventory is honest**: it enumerates what it will remove,
+  names unlanded takes, never touches landed history, and until
+  `--full`, the op log can resurrect even what it abandoned.
+
+## What's verified, and what isn't
+
+Compositor's milestones each have a scripted exit-criterion test — the
+ladder runs a real daemon, real tmux, real dev server end to end:
+
+| Suite | Proves |
+|---|---|
+| `bb e2e` | Two agents' edits both reach the running app; toggling one off removes it live; keep is a byte-identical no-op |
+| `bb recovery` | kill -9 + repo sabotage; reconcile repairs everything |
+| `bb conflict` | The full collision flow: collide → badges → stack → markers → resolve → clean; plus absorb and exclusive/DB hooks |
+| `bb tui` | The status pane driven by real tmux keystrokes |
+| `bb destroy-test` | init ↔ destroy symmetry, byte-for-byte with `--full` |
+
+The honest caveats: the suites use *scripted fake agents* (same window,
+same cwd, same prompt plumbing — but nobody's CI has run a live `claude`
+end to end), and **agent-done hooks aren't implemented** — no take ever
+reports "ready", so deciding a take is done is entirely your call, made the
+way this book has described all along: by using the app. When an agent's
+window closes, reconcile marks the take `idle`; that's the closest thing to
+a done-signal today.

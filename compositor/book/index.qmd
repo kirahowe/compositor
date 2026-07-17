@@ -1,0 +1,69 @@
+# Preface {.unnumbered}
+
+Compositor manages many concurrent coding-agent sessions against a single
+repository, and composites all of their in-flight work into **one live,
+running dev server**. You review an agent's work by *using the app*, not by
+reading diffs. When a change feels right, you keep it and it lands on trunk —
+and the running app doesn't so much as flicker, because you were already
+looking at the result.
+
+This book is the missing manual: enough background to understand what
+compositor is doing on your behalf, and a hands-on path from a fresh install
+to running several agents against a real project.
+
+## Who this is for {.unnumbered}
+
+You're a software developer. You're comfortable in a terminal, you've used a
+coding agent like Claude Code or Codex, and you have opinions about your
+editor. You do **not** need to know:
+
+- **tmux.** Compositor runs everything inside a tmux session, so there's a
+  whole chapter ([@sec-tmux]) that teaches you the handful of gestures you
+  need, from zero.
+- **Jujutsu (jj).** It's the version-control substrate that makes the whole
+  trick possible, but compositor's contract is that you never have to touch
+  it. [@sec-under-the-hood] explains what it's doing, for the curious.
+- **Clojure or Babashka.** Compositor happens to be written in it. You'll run
+  `bb` once or twice to install things; that's all.
+
+## How the book is organized {.unnumbered}
+
+**Part I — Orientation** explains the idea ([@sec-the-idea]) and gives the
+uninitiated a working introduction to tmux ([@sec-tmux]), including a
+suggested configuration that might feel familiar if you live in vim.
+
+**Part II — Hands on** is the practical core: installing the prerequisites
+([@sec-setup]), initializing your first project and landing your first change
+([@sec-first-project]), the everyday rhythm of working with several takes at
+once ([@sec-everyday]), and what to do when two takes collide
+([@sec-collisions]).
+
+**Part III — Looking deeper** opens the hood ([@sec-under-the-hood]) and
+ends with a reference chapter ([@sec-reference]) you can keep open in a tab:
+every command, every config key, every status-pane keystroke, and a
+troubleshooting table.
+
+If you want the shortest path to trying it: skim [@sec-the-idea], read
+[@sec-tmux] if tmux is new to you, then work through [@sec-setup] and
+[@sec-first-project] with a real project open in another window.
+
+## A note on maturity {.unnumbered}
+
+Compositor is young. Its milestones M0–M4 are each verified by scripted,
+hermetic end-to-end tests — a real daemon, real tmux, a real dev server, and
+scripted fake agents. What those tests *don't* cover yet is a live
+`claude`/`codex` session driven end to end, and the "agent says it's done"
+hooks are deliberately not implemented yet (you decide when a take is done by
+looking at it — which is rather the point anyway). The book flags these edges
+where they matter.
+
+## Conventions {.unnumbered}
+
+- `comp` is compositor's command-line interface. [@sec-setup] shows several
+  ways to get a `comp` command on your PATH; the book assumes you have one.
+- Shell blocks starting with `$` show a command and its output; blocks
+  without it are content to copy.
+- tmux key sequences are written like `C-b w`: press **Ctrl-b**, release,
+  then press **w**.
+- tmux windows are referred to by *name* (`daemon`, `dev`, `ui`, `s1`…), not
+  by number — window numbers depend on your tmux configuration.

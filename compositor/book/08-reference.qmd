@@ -1,0 +1,143 @@
+# Reference {#sec-reference}
+
+Everything on one page: commands, keys, config, states, paths, and a
+troubleshooting table.
+
+## CLI commands
+
+Every command is run from anywhere inside the project's repo. Mutating
+commands go through the daemon (auto-started if down).
+
+| Command | What it does |
+|---|---|
+| `comp init [--yes]` | Interview → plan → confirm → set everything up. `--yes` skips the interview and confirmation (requires detectable trunk + dev command, or an existing config). Safe to re-run: on an initialized project it ensures everything is up. |
+| `comp destroy [--force] [--full]` | Exactly invert init: tmux server, workspaces, unlanded commits, state dir. `--force` skips confirmation; `--full` also removes `.jj/` if init created it. Landed work is never touched. |
+| `comp config [edit]` | Print the config path and contents; `edit` opens it in `$EDITOR`. |
+| `comp ui` | Run the status pane in the current terminal. |
+| `comp new "<intent>"` | Spawn a take: workspace off trunk, warmup, agent window, applied to the stage. |
+| `comp ls` | List takes: id, state, applied, change id, intent, badges. |
+| `comp status` | The same, as data: `{:sessions … :megamerge … :collisions … :last-op …}`. |
+| `comp toggle <id>` | Apply/unapply a take — the app changes live. Exclusive takes swap the stage ([@sec-exclusive]). |
+| `comp keep <id>` | Land a take on trunk. Gated on conflicts; rebases all survivors. |
+| `comp drop <id>` | Abandon a take: window, workspace, and change all cleaned away. |
+| `comp stack <id> <onto>` | Re-parent take `id` onto take `onto`; conflict markers (if any) materialize in `id`'s workspace for its agent. |
+| `comp send <id> <text…>` | Type text into a take's agent window. |
+| `comp absorb` | Fold dev-workspace hand-tweaks back into the takes that own those lines; reports unattributable leftovers. Refuses while the composite is conflicted. |
+| `comp undo [op-id]` | Restore the state before the last comp command (or to an explicit `jj op log` id), then reconcile. |
+| `comp app` | Open the stage in your browser (runs `:open-app-cmd`). |
+
+## Status pane keys
+
+| Key | Action |
+|---|---|
+| `↑`/`↓` or `j`/`k` | Select a row |
+| `n` | New take (type intent, `Enter` spawns, `Esc` cancels) |
+| `t` / `Space` | Toggle selected take on/off stage |
+| `K` | Keep selected take |
+| `D` | Drop selected take |
+| `s` then a digit | Stack selected take onto the take with that id (any other key cancels) |
+| `a` | Absorb |
+| `u` | Undo |
+| `q` / `Ctrl-c` | Quit the pane (a view only — nothing else stops) |
+
+One operation runs at a time; the pane shows `… <op>` while busy, then a
+`✓`/`✗` flash.
+
+## config.edn
+
+Lives at `<state>/config.edn` (`comp config` prints the path; `comp config
+edit` opens it). Every value is a program of *yours* — compositor runs them
+at the right moments through your login shell.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `:trunk` | detected from checked-out branch | The branch takes land on — "what's live". |
+| `:dev-server-cmd` | detected (`npm run dev`, `bb dev`, `just dev`, `make dev`) | Runs in the dev (composite) workspace, in the `dev` window. |
+| `:agent-cmd` | `"claude {prompt}"` | The agent CLI. `{prompt}` is replaced by the take's intent, quoted, as an argument. Must contain `{prompt}`. |
+| `:warmup-cmd` | `nil` | Runs in every new take workspace before the agent starts — deps, `.env`, whatever a fresh checkout is missing. See [@sec-first-project]. |
+| `:open-app-cmd` | `"open http://localhost:3000"` | What `comp app` runs. Set your real port; `xdg-open` on Linux. |
+| `:mux` | `"tmux -L compositor"` | The tmux invocation (dedicated socket — [@sec-tmux-sockets]). |
+| `:exclusive-globs` | migrations + lockfiles (see below) | A take touching any match becomes exclusive ([@sec-exclusive]). |
+| `:db-snapshot-cmd` | `nil` | Runs (in the dev workspace) before an exclusive take steps on stage. |
+| `:db-restore-cmd` | `nil` | Runs after an exclusive take steps off stage. |
+| `:agent-done-hook` | `"none"` | Reserved (`"claude"`/`"codex"` accepted but not yet implemented — no take reports "ready" today). |
+
+Default `:exclusive-globs`:
+
+```clojure
+["**/migrations/**"
+ "**/package-lock.json" "**/pnpm-lock.yaml" "**/yarn.lock"
+ "**/Cargo.lock" "**/poetry.lock" "**/deps.edn"]
+```
+
+::: {.callout-important}
+## Commands run through your login shell, non-interactively
+
+PATH and exported environment from `.zprofile`/`.zshenv`/`.profile` apply.
+**Aliases and functions from `.zshrc` do not** (interactive-only). Inline
+environment instead:
+
+```clojure
+:agent-cmd "CLAUDE_CONFIG_DIR=$HOME/.claude-work claude {prompt}"
+```
+:::
+
+## Take states
+
+| State | Meaning |
+|---|---|
+| `running` | Agent window alive; compositor is watching its workspace. |
+| `needs-rebase` | The take currently conflicts (with another take or with trunk). See [@sec-collisions]. |
+| `idle` | Its agent window is gone; the work is intact. Rerun the agent in a new take, or drop. |
+| `drafting` | Momentary: record created, workspace not yet. Seen only if creation was interrupted (reconcile cleans these). |
+
+Badges (the trailing `⚠ …` on a row) carry the specifics: stalled agent
+(no file changes for 90 s), became-exclusive notices, or the error from the
+last operation on that take.
+
+## Paths
+
+| Path | What |
+|---|---|
+| `~/.local/state/compositor/<hash>/` | Per-project state root (`$XDG_STATE_HOME` respected). `comp config` prints the exact path. |
+| `<state>/config.edn` | Project config. |
+| `<state>/state.edn` | Take records. |
+| `<state>/daemon.log` | Daemon post-mortems. |
+| `<state>/logs/<window>.log` | Captured output of every tmux window (`daemon`, `dev`, `ui`, `s1`…). |
+| `<state>/ws/dev/` | The dev (composite) workspace — the dev server's cwd. |
+| `<state>/ws/<id>/` | Take `<id>`'s workspace — its agent's cwd. |
+| `<repo>/.jj/` | The only thing added to your repo. `comp destroy --full` removes it if init created it. |
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Row says `⚠ no file changes yet — check the agent in its window` | Agent stuck on login/onboarding/permission prompt | Go to its window (`C-b w`) and answer it. Badge clears on first edit. |
+| Init: "the 'dev' window died as soon as it started" (output echoed) | Dev command wrong, or depends on missing deps/env in the dev workspace | Fix `:dev-server-cmd` (or add `:warmup-cmd`) via `comp config edit`, re-run `comp init`. |
+| Agent can't find tools / behaves differently than in your terminal | Command relied on `.zshrc` aliases or functions | Inline env in `:agent-cmd` (callout above). |
+| Agent's tests/build fail immediately in its workspace | Fresh checkout: no `node_modules`, no `.env` | Set `:warmup-cmd` ([@sec-first-project]). |
+| `tmux attach` says no sessions | Wrong socket | `tmux -L compositor attach`. |
+| Prefix keys go to the wrong tmux | You attached from inside your own tmux | Prefix twice (`C-b C-b …`) reaches the inner server; or attach from a fresh non-tmux terminal. |
+| `comp` commands hang or error, `ui` shows `○` | Daemon down (auto-restarts) or wedged (window alive, socket dead) | Wait/retry any `comp` command; if truly wedged: `tmux -L compositor kill-server`, then any `comp` command. |
+| App stopped updating; two rows show `needs-rebase` | Collision — stage is holding the last good composite | [@sec-collisions]: stack, pick one, or send back. |
+| `✗ This take collides with what's live` on keep | Trunk moved under the take | `comp send <id> "resolve the conflict…"`, then keep. |
+| Undid a keep/drop, take missing from `comp ls` | Undo restores the repo, not the pruned record | The change survives as a repo head — start a new take from it. |
+| App shows stale state after toggling a migration take | No DB hooks configured | Set `:db-snapshot-cmd`/`:db-restore-cmd` ([@sec-exclusive]), or reset the dev DB by hand. |
+
+## Developing compositor itself
+
+From the compositor checkout:
+
+| Task | What |
+|---|---|
+| `bb test` | Unit tests (pure; no jj/tmux needed) |
+| `bb integration` | jj/tmux command-sequence test |
+| `bb e2e` | M1 exit criterion, live end to end |
+| `bb recovery` | M2: kill -9 + sabotage, reconcile repairs |
+| `bb conflict` | M3: collide/stack/resolve, absorb, exclusive + DB hooks |
+| `bb tui` | M4: drive the status pane with real keystrokes |
+| `bb destroy-test` | init ↔ destroy symmetry |
+| `bb lint` | clj-kondo, zero warnings |
+| `bb gen-script` | Emit the standalone `./compositor` uberscript |
+| `bb book` | Render this book into `public/` |
+| `bb book-preview` | Serve the book locally with hot reload |
