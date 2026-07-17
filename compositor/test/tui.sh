@@ -78,7 +78,7 @@ cat > "$STATE/config.edn" <<EOF
 EOF
 
 echo "== comp init spawns daemon + dev server + ui window"
-compc init >/dev/null || { echo "  FAIL: comp init"; FAIL=1; }
+compc init --yes >/dev/null || { echo "  FAIL: comp init"; FAIL=1; }
 wait_until 15 "daemon up" test -s "$STATE/daemon.port"
 wait_until 10 "ui window exists" \
   bash -c "tmux -L '$SOCK' list-windows -t compositor -F '#{window_name}' | grep -qx ui"

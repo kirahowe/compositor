@@ -23,11 +23,13 @@
                           [compositor.jj-test]
                           [compositor.graph-test]
                           [compositor.config-test]
+                          [compositor.setup-test]
                           [compositor.tui-test])
                :task     (let [{:keys [fail error]}
                                (t/run-tests 'compositor.jj-test
                                             'compositor.graph-test
                                             'compositor.config-test
+                                            'compositor.setup-test
                                             'compositor.tui-test)]
                            (System/exit (if (pos? (+ fail error)) 1 0)))}
 
@@ -45,6 +47,9 @@
 
   tui         {:doc  "M4 status-pane test: drive the charm.clj ui with real tmux keystrokes (same deps as e2e)"
                :task (shell "bash" "test/tui.sh")}
+
+  destroy-test {:doc  "init↔destroy symmetry: interview, detection, full/default destroy, death report (same deps as e2e)"
+                :task (shell "bash" "test/destroy.sh")}
 
   lint        {:doc  "clj-kondo static analysis"
                :task (shell "clj-kondo" "--lint" "src" "test")}

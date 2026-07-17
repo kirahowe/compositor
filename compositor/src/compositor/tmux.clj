@@ -5,6 +5,8 @@
    with their own terminal (spec §3). Always socket-scoped so we never collide
    with the user's own tmux or nest inside it (review §12)."
   (:require [babashka.process :as p]
+            [babashka.fs :as fs]
+            [compositor.config :as config]
             [clojure.string :as str]))
 
 ;; The compositor's own tmux session name (inside the -L compositor socket).
@@ -28,22 +30,40 @@
   [cfg]
   (zero? (:exit (tmux cfg ["has-session" "-t" session-name] :check? false))))
 
+(defn pipe-window!
+  "Mirror a window's output into a log file (tmux pipe-pane), so a command
+   that dies instantly — wrong dev command, agent that can't start — leaves
+   its last words somewhere readable."
+  [cfg wname log]
+  (fs/create-dirs (fs/parent log))
+  (tmux cfg ["pipe-pane" "-o" "-t" (str session-name ":" wname)
+             (str "cat >> " (config/sh-quote (str log)))]
+        :check? false))
+
 (defn ensure-session
   "Create the compositor session (detached) with a first window if absent."
-  [cfg {:keys [window dir cmd]}]
+  [cfg {:keys [window dir cmd log]}]
   (when-not (running? cfg)
     (tmux cfg (cond-> ["new-session" "-d" "-s" session-name "-n" (or window "daemon")]
                 dir (into ["-c" dir])
-                cmd (into [cmd])))))
+                cmd (into [cmd])))
+    (when log (pipe-window! cfg (or window "daemon") log))))
 
 (defn new-window
   "Open a window named `wname` in `dir` running `cmd`. `cmd` is a single argv
    string passed to the shell tmux spawns; the agent's initial prompt travels
    as part of `cmd` (argv), never via send-keys (review F9)."
-  [cfg {:keys [wname dir cmd]}]
+  [cfg {:keys [wname dir cmd log]}]
   (tmux cfg (cond-> ["new-window" "-t" session-name "-n" wname]
               dir (into ["-c" dir])
-              cmd (into [cmd]))))
+              cmd (into [cmd])))
+  (when log (pipe-window! cfg wname log)))
+
+(defn kill-server!
+  "Tear down the compositor tmux server entirely — safe because the socket
+   (-L) is dedicated; the user's own tmux is untouched."
+  [cfg]
+  (tmux cfg ["kill-server"] :check? false))
 
 (defn kill-window [cfg wname]
   (tmux cfg ["kill-window" "-t" (str session-name ":" wname)] :check? false))

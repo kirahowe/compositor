@@ -40,6 +40,9 @@
 (def ^:private ignored-dirs #{".jj" ".git" "node_modules" ".next" "dist"
                               "target" ".turbo" "build" ".parcel-cache"})
 
+(def ^:private stall-hint-prefix "no file changes yet")
+(def ^:private stall-after-ms 90000)
+
 (defn- fingerprint
   "Max last-modified millis under dir, skipping VCS/build dirs. A cheap change
    detector; the fswatcher pod replaces this when github is reachable."
@@ -74,19 +77,40 @@
        #(cond-> (assoc % :files-touched files :exclusive excl)
           conf?   (assoc :state "needs-rebase")
           (and (not conf?) (= "needs-rebase" (:state %))) (assoc :state "running")
+          ;; the agent produced activity — retire the stall hint
+          (and (seq files) (some-> (:last-error %) (str/starts-with? stall-hint-prefix)))
+          (assoc :last-error nil)
           demote? (assoc :applied false
                          :last-error (str "became exclusive (migration/lockfile) — "
                                           "apply it alone: comp toggle " sid))))
       (graph/refresh-then-materialize! proj))))
 
+(defn- hint-stalled!
+  "A running take whose agent has produced no file changes after 90s is
+   usually an agent that never really started (onboarding screen, wrong
+   profile, auth prompt) — say so on the row instead of staying silent."
+  [store now]
+  (doseq [s (store/sessions store)
+          :when (and (= "running" (:state s))
+                     (empty? (:files-touched s))
+                     (:created-at s)
+                     (> (- now (:created-at s)) stall-after-ms)
+                     (nil? (:last-error s)))]
+    (store/update-session! store (:id s)
+                           #(assoc % :last-error
+                                   (str stall-hint-prefix " — check the agent in its window ("
+                                        (:tmux-window %) ")")))))
+
 (defn- start-watch!
   "Poll running sessions; on a workspace that changed and then went quiet for
-   `debounce` ms, submit a snapshot+compose. Returns a stop! fn."
+   `debounce` ms, submit a snapshot+compose. Also badges takes whose agent
+   never produced any file activity. Returns a stop! fn."
   [{:keys [store] :as proj} submit {:keys [poll debounce] :or {poll 250 debounce 500}}]
   (let [running? (atom true)
         fps      (atom {})]                         ; sid -> {:fp .. :dirty-at ..}
     (async/thread
       (while @running?
+        (hint-stalled! store (System/currentTimeMillis))
         ;; watch every session that has a workspace — 'idle' agents may still
         ;; be edited by the user, and snapshotting a conflicted take is safe
         ;; (the megamerge gate is downstream, in materialize!)

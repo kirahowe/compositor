@@ -77,7 +77,7 @@ cat > "$STATE/config.edn" <<EOF
 EOF
 
 echo "== comp init: daemon + dev server up, composite serving trunk"
-compc init || { echo "  FAIL: comp init"; FAIL=1; }
+compc init --yes || { echo "  FAIL: comp init"; FAIL=1; }
 wait_until 15 "daemon.port written" test -s "$STATE/daemon.port"
 wait_until 15 "dev server serving the composite" serves header 'v1'
 

@@ -1,6 +1,8 @@
 (ns compositor.main
   "CLI entry + dispatch. `comp <cmd>`:
-     init                     set up the project, launch daemon + dev server + ui
+     init [--yes]             interview + plan + confirm, then set everything up
+     destroy [--force|--full] exactly invert init (--full also de-colocates)
+     config [edit]            show (or open) this project's config.edn
      ui                       the status pane: live session list, one-key actions
      new \"<intent>\"           spawn a session (agent in its own window)
      ls                       list sessions
@@ -21,11 +23,9 @@
    The ui is required lazily so plain CLI calls never pay charm.clj's load."
   (:require [compositor.config :as config]
             [compositor.store :as store]
-            [compositor.jj :as jj]
-            [compositor.tmux :as tmux]
-            [compositor.graph :as graph]
             [compositor.daemon :as daemon]
             [compositor.client :as client]
+            [compositor.setup :as setup]
             [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]))
@@ -44,48 +44,6 @@
   (if error
     (binding [*out* *err*] (println "✗" error) (System/exit 1))
     (do (when (some? ok) (prn ok)) ok)))
-
-;; ── init ─────────────────────────────────────────────────────────────────────
-
-(defn- check-gitignore
-  "Warn (don't fail) if build output / dev DB likely isn't ignored — jj would
-   snapshot it into the composite and warn on every large file (review F11)."
-  [repo]
-  (let [gi (fs/path repo ".gitignore")
-        txt (if (fs/exists? gi) (slurp (str gi)) "")
-        missing (remove #(str/includes? txt %) ["node_modules"])]
-    (when (seq missing)
-      (binding [*out* *err*]
-        (println "⚠ .gitignore may not cover:" (str/join ", " missing)
-                 "— build output can pollute the composite. Add it before heavy use.")))))
-
-(defn cmd-init [_args]
-  (let [repo  (config/repo-root)
-        state (config/state-root repo)
-        cfg   (config/save-config state (merge config/defaults (config/load-config state)))
-        ctx   (config/context repo cfg)
-        proj  {:ctx ctx :cfg cfg :store (store/open state) :state state :repo repo}]
-    (when-not (fs/exists? (fs/path repo ".jj"))
-      (jj/git-init ctx))
-    ;; persist immutability into repo config so the user's own jj is guarded too (F3)
-    (jj/run ctx ["config" "set" "--repo"
-                 "revset-aliases.\"immutable_heads()\"" (str "present(" (:trunk cfg) ")")]
-            :check? false)
-    (check-gitignore repo)
-    (when-not (graph/initialized? proj)               ; re-init = ensure up, not re-create
-      (graph/init! proj))
-    (tmux/ensure-session cfg {:window "daemon" :dir repo :cmd (client/daemon-cmd cfg)})
-    (let [wins (set (tmux/list-windows cfg))]
-      (when-not (wins "daemon")
-        (tmux/new-window cfg {:wname "daemon" :dir repo :cmd (client/daemon-cmd cfg)}))
-      (when-not (wins "dev")
-        (tmux/new-window cfg {:wname "dev" :dir (config/dev-ws-dir state)
-                              :cmd (:dev-server-cmd cfg)}))
-      (when-not (wins "ui")
-        (tmux/new-window cfg {:wname "ui" :dir repo :cmd (client/ui-cmd cfg)})))
-    (println (str "✓ Initialized. Daemon, dev server and status pane are running in " (:mux cfg) "."))
-    (println (str "  Attach:  " (:mux cfg) " attach    (the 'ui' window is the cockpit)"))
-    (println "  Or:      comp new \"add a dark mode toggle\"  /  comp ui  from any shell")))
 
 ;; ── ls rendering ─────────────────────────────────────────────────────────────
 
@@ -107,7 +65,14 @@
 (defn -main [& args]
   (let [[cmd & more] args]
     (case cmd
-      "init"    (cmd-init more)
+      "init"    (setup/init! (set more))
+      "destroy" (setup/destroy! (set more))
+      "config"  (let [repo (config/repo-root)
+                      f    (config/config-file (config/state-root repo))]
+                  (if (= "edit" (first more))
+                    (p/shell {:continue true} (or (System/getenv "EDITOR") "vi") f)
+                    (do (println f)
+                        (when (fs/exists? f) (print (slurp f)) (flush)))))
       "_daemon" (daemon/start (load-proj))
       "ui"      (do (require 'compositor.tui)          ; lazy: only the ui pays for charm
                     ((resolve 'compositor.tui/run!) (load-proj)))
@@ -127,5 +92,5 @@
       "app"     (let [{:keys [cfg]} (load-proj)]
                   (p/shell {:continue true} "bash" "-c" (:open-app-cmd cfg)))
       (do (binding [*out* *err*]
-            (println "usage: comp <init|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
+            (println "usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
           (System/exit 2)))))

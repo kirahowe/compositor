@@ -90,6 +90,19 @@
   [ctx revset & {:keys [dir]}]
   (out ctx ["log" "-r" revset "--no-graph" "-T" "change_id"] :dir dir))
 
+(defn resolves?
+  "Does `revset` resolve to at least something jj can log? False for
+   abandoned/unknown change ids."
+  [ctx revset & {:keys [dir]}]
+  (zero? (:exit (run ctx ["log" "-r" revset "--no-graph" "-T" "change_id"]
+                     :dir dir :check? false))))
+
+(defn in-trunk?
+  "Is `cid` reachable from the trunk bookmark (i.e. landed)?"
+  [ctx trunk cid]
+  (some? (out ctx ["log" "-r" (str cid " & ::" trunk) "--no-graph" "-T" "change_id"]
+              :check? false)))
+
 (defn conflicted?
   "True if the commit at `revset` records a conflict. This is the daemon's
    gate before ever materializing the composite (review F6)."

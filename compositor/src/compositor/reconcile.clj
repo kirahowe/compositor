@@ -35,22 +35,14 @@
             [babashka.fs :as fs]
             [clojure.string :as str]))
 
-(defn- resolves? [ctx revset]
-  (zero? (:exit (jj/run ctx ["log" "-r" revset "--no-graph" "-T" "change_id"]
-                        :check? false))))
-
-(defn- in-trunk? [ctx trunk cid]
-  (some? (jj/out ctx ["log" "-r" (str cid " & ::" trunk) "--no-graph" "-T" "change_id"]
-                 :check? false)))
-
 (defn- ensure-megamerge!
   "Megamerge + dev workspace exist, or are recreated. Returns
    {:megamerge id :mm-recreated? bool :dev-repaired? bool}."
   [{:keys [ctx cfg store state]}]
   (let [mm      (:megamerge @(:cache store))
         dev     (config/dev-ws-dir state)
-        mm-ok?  (boolean (and mm (resolves? ctx mm)))
-        dev-ok? (boolean (and (fs/exists? dev) (resolves? ctx "dev@")))
+        mm-ok?  (boolean (and mm (jj/resolves? ctx mm)))
+        dev-ok? (boolean (and (fs/exists? dev) (jj/resolves? ctx "dev@")))
         mm'     (if mm-ok? mm (jj/new-commit ctx [(:trunk cfg)] "compositor: composite"))]
     (when-not mm-ok?
       (swap! (:cache store) assoc :megamerge mm')
@@ -94,8 +86,8 @@
     (doseq [s (store/sessions store)]
       (let [cid (:change-id s)]
         (cond
-          (or (nil? cid) (not (resolves? ctx cid))) (prune! proj s :change-gone pruned)
-          (in-trunk? ctx trunk cid)                 (prune! proj s :landed pruned)
+          (or (nil? cid) (not (jj/resolves? ctx cid))) (prune! proj s :change-gone pruned)
+          (jj/in-trunk? ctx trunk cid)                 (prune! proj s :landed pruned)
           :else
           (when (and (:workspace s) (not (fs/exists? (:workspace s))))
             (repair-workspace! proj s)

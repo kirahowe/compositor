@@ -52,9 +52,11 @@
   (when-not (and (tmux/running? cfg)
                  (contains? (set (tmux/list-windows cfg)) "daemon"))
     (fs/delete-if-exists (config/port-file state))
-    (tmux/ensure-session cfg {:window "daemon" :dir repo :cmd (daemon-cmd cfg)})
-    (when-not (contains? (set (tmux/list-windows cfg)) "daemon")
-      (tmux/new-window cfg {:wname "daemon" :dir repo :cmd (daemon-cmd cfg)})))
+    (let [w {:dir repo :cmd (config/login-shell-cmd (daemon-cmd cfg))
+             :log (config/win-log state "daemon")}]
+      (tmux/ensure-session cfg (assoc w :window "daemon"))
+      (when-not (contains? (set (tmux/list-windows cfg)) "daemon")
+        (tmux/new-window cfg (assoc w :wname "daemon")))))
   (loop [n 0]
     (when-not (fs/exists? (config/port-file state))
       (if (> n 150)

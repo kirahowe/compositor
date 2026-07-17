@@ -7,10 +7,11 @@
    so agents can't see each other and our watchers don't recurse into the
    repo (review F14):
      <XDG_STATE_HOME>/compositor/<hash>/
-       config.edn        this map
+       config.edn        this map (comp config edit)
        state.edn         session records (store.clj)
        daemon.port       the localhost port the daemon is listening on
        daemon.log
+       logs/<win>.log    every tmux window's output (pipe-pane), for post-mortems
        ws/<sid>          session workspaces
        ws/dev            the dev (composite) workspace"
   (:require [babashka.fs :as fs]
@@ -63,9 +64,30 @@
 (defn state-file  [state]  (str (fs/path state "state.edn")))
 (defn port-file   [state]  (str (fs/path state "daemon.port")))
 (defn log-file    [state]  (str (fs/path state "daemon.log")))
+(defn logs-dir    [state]  (str (fs/path state "logs")))
+(defn win-log     [state wname] (str (fs/path state "logs" (str wname ".log"))))
 (defn ws-root     [state]  (str (fs/path state "ws")))
 (defn ws-dir      [state sid] (str (fs/path state "ws" (str sid))))
 (defn dev-ws-dir  [state]  (str (fs/path state "ws" "dev")))
+
+;; Shell helpers — every user command (agent, dev server, warmup, DB hooks)
+;; runs through the user's login shell, so PATH and exported env from
+;; .zprofile/.zshenv/.profile apply. (Aliases and functions from interactive
+;; rc files still don't — that's interactive-only; init says so.)
+(defn sh-quote [s] (str "'" (str/replace s "'" "'\\''") "'"))
+
+(defn user-shell [] (or (System/getenv "SHELL") "/bin/sh"))
+
+(defn login-shell-cmd
+  "`cmd` as a single string that runs it via the user's login shell — for
+   tmux windows (tmux itself spawns via sh -c)."
+  [cmd]
+  (str (user-shell) " -l -c " (sh-quote cmd)))
+
+(defn login-shell-argv
+  "`cmd` as an argv vector for babashka.process."
+  [cmd]
+  [(user-shell) "-l" "-c" cmd])
 
 (defn validate
   "Minimal contract check. Returns cfg or throws ex-info listing problems."

@@ -43,9 +43,28 @@ bb --version                                # expect ≥ 1.12.218
 cd your-project
 bb --config /path/to/compositor/bb.edn comp init      # from source
 # or, once installed via bbin/Homebrew:
-comp init            # daemon + dev server + status pane, all in tmux
+comp init            # interview → plan → confirm → daemon + dev server + ui
 tmux -L compositor attach                             # the 'ui' window:
 ```
+
+`comp init` tells you exactly what it will change **before doing it**: it
+detects `:trunk` from your checked-out branch (never a hardcoded `main`) and
+the dev command from the project (`package.json`/`bb.edn`/justfile/Makefile),
+asks three questions when there's no config yet, preflights every command
+through your login shell, and checks that the dev server didn't die on the
+spot — if it did, you get its output, not a silent missing window. Everything
+it creates is inventoried, and **`comp destroy` exactly inverts it** (tmux,
+workspaces, unlanded commits, the config alias, the state dir — landed work
+is trunk history and is never touched). `comp destroy --full` also removes
+`.jj/` when init created it. Until `--full`, jj's op log can restore anything
+destroy abandoned.
+
+One sharp edge to know: agent/dev commands run non-interactively through your
+login shell — PATH and exported env apply, but **aliases and functions from
+`.zshrc` don't**. Put env inline instead, e.g.
+`:agent-cmd "CLAUDE_CONFIG_DIR=$HOME/.claude-kira claude {prompt}"`. Every
+window's output is captured to `<state>/logs/<window>.log` (`comp config`
+prints where that is).
 
 ```
 compositor   ● daemon
@@ -76,6 +95,8 @@ comp absorb          # hand-tweaks in the dev app flow back into their takes
 comp undo            # restore the state before the last comp command
 comp status          # megamerge + collisions + last op, as data
 comp ui              # the status pane, in whatever terminal you're in
+comp config edit     # this project's config.edn, in $EDITOR
+comp destroy         # take it all down again (--full: de-colocate too)
 ```
 
 The tmux session (`tmux -L compositor`) holds everything: window 0 the
@@ -96,6 +117,7 @@ bb e2e           # M1 exit criterion, live: daemon + tmux + dev server + fake ag
 bb recovery      # M2 exit criterion: kill -9 + sabotage, reconcile repairs
 bb conflict      # M3 exit criterion: collide/stack/resolve, absorb, exclusive+DB hooks
 bb tui           # M4 exit criterion: drive the status pane with real tmux keystrokes
+bb destroy-test  # init↔destroy symmetry: interview, detection, full/default destroy
 bb lint          # clj-kondo (zero warnings)
 bb gen-script    # emit the standalone ./compositor uberscript (inlines charm.clj)
 ```
@@ -104,7 +126,8 @@ bb gen-script    # emit the standalone ./compositor uberscript (inlines charm.cl
 
 ```
 src/compositor/
-  main.clj       CLI dispatch + init (ui loads lazily so plain calls stay fast)
+  main.clj       CLI dispatch (ui loads lazily so plain calls stay fast)
+  setup.clj      init (interview/plan/preflight) + destroy, exact inverses
   client.clj     socket transport shared by CLI + tui; auto-starts the daemon
   tui.clj        the status pane: charm.clj (Bubble Tea for Clojure), Elm-shaped
   jj.clj         the single jj contract: templates→data, the serialization queue

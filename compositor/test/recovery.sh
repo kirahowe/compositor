@@ -75,7 +75,7 @@ cat > "$STATE/config.edn" <<EOF
  :agent-done-hook "none"}
 EOF
 
-compc init >/dev/null || { echo "  FAIL: comp init"; FAIL=1; }
+compc init --yes >/dev/null || { echo "  FAIL: comp init"; FAIL=1; }
 wait_until 15 "daemon up" test -s "$STATE/daemon.port"
 compc new "header"  >/dev/null && compc new "footer" >/dev/null && \
   compc new "sidebar" >/dev/null || { echo "  FAIL: comp new"; FAIL=1; }
