@@ -1,0 +1,421 @@
+-- allium: 3
+-- compositor.allium
+--
+-- Scope: the core composite domain of compositor — takes (concurrent
+--   coding-agent conversations, one desired change each) and the stage
+--   (one live dev server rendering what's live + every applied take).
+-- Includes: Take lifecycle, apply/unapply, keep/drop, stack/send-back,
+--   absorb, collision surfacing, exclusive takes with DB hooks, undo,
+--   the agent seat's isolation guarantees.
+-- Excludes:
+--   - comp init / comp destroy (setup↔teardown symmetry — separate spec)
+--   - daemon transport, watch debouncing, boot-time reconcile (implementation)
+--   - jujutsu mechanics (megamerge/scratch commits, workspaces, op log):
+--     the storage engine. The spec never names a jj command; jj-backed
+--     facts enter as black box functions.
+-- Terminology: the domain word is "take" (user-facing vocabulary — naming
+--   is the model). The implementation says "session"; the spec does not.
+--
+-- Decisions (elicited 2026-07-17):
+--   - `ready` is specced as planned behaviour; the F8 agent-done hook
+--     that produces it is not built yet (see open questions).
+--   - Kept/dropped takes are removed, not archived: landed work is
+--     trunk history, abandoned work survives only in the op log.
+
+given {
+    stage: Stage
+}
+
+------------------------------------------------------------
+-- External Entities
+------------------------------------------------------------
+
+-- The coding-agent CLI (claude / codex / ...), spawned per take.
+-- Somebody else's program: it gets an opening prompt and a place to
+-- work; it edits files and nothing else.
+external entity Agent {}
+
+-- The one human at the cockpit. Not multiplayer.
+external entity Human {}
+
+------------------------------------------------------------
+-- Entities and Variants
+------------------------------------------------------------
+
+-- The running dev app — the thing the human plays with. Renders
+-- what's live + every applied take when the composite is clean; keeps
+-- showing the last good composite when it is not. Exactly one stage.
+entity Stage {
+    conflicted: Boolean
+    showing: current_composite | last_good_composite
+
+    takes: Take with stage = this
+    applied_takes: takes where applied
+
+    invariant CollisionNeverReachesTheApp {
+        conflicted implies showing = last_good_composite
+    }
+
+    invariant CleanCompositeIsLive {
+        not conflicted implies showing = current_composite
+    }
+}
+
+-- One conversation with an agent about one desired change. Started
+-- from the human's intent, worked on in isolation, felt on the stage,
+-- and finally kept (landed) or dropped (abandoned) — both remove it.
+entity Take {
+    stage: Stage
+    intent: String                  -- the original prompt, verbatim
+    created_at: Timestamp
+    state: drafting | running | ready | needs_rebase
+    applied: Boolean                -- part of what the stage renders?
+    exclusive: Boolean              -- touches migrations/lockfiles; must be alone on stage
+    files_touched: Set<String>      -- feeds exclusivity and collision attribution
+    stacked_on: Take?               -- deliberately builds on that take's work
+    colliding: Boolean              -- badge: collides with another applied take
+
+    transitions state {
+        drafting -> running
+        running -> ready            -- agent reports done (F8, planned)
+        ready -> running            -- new agent activity re-opens it
+        running -> needs_rebase     -- its own work now carries conflict markers
+        ready -> needs_rebase
+        needs_rebase -> running     -- markers resolved
+    }
+}
+
+------------------------------------------------------------
+-- Config
+------------------------------------------------------------
+
+-- The rest of project configuration (dev server command, agent command,
+-- warmup, DB snapshot/restore hooks, open-app command) is "every value
+-- somebody else's program" — the product boundary. Those parameterize
+-- external programs, not domain behaviour, so they stay out of the spec.
+config {
+    -- A take whose work touches any of these is exclusive. Lockfiles
+    -- are migrations in disguise: two installs collide forever.
+    exclusive_globs: Set<String> = { "**/migrations/**",
+                                     "**/package-lock.json", "**/pnpm-lock.yaml",
+                                     "**/yarn.lock", "**/Cargo.lock",
+                                     "**/poetry.lock", "**/deps.edn" }
+
+    -- A running take with no file changes after this long is usually
+    -- an agent that never really started; say so on its row.
+    stall_hint_after: Duration = 90.seconds
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+-- ── starting a take ─────────────────────────────────────────────────
+
+rule StartTake {
+    when: StartTake(_, intent)
+    ensures:
+        let take = Take.created(stage: stage, intent: intent,
+                                created_at: now, state: drafting,
+                                applied: false, exclusive: false,
+                                files_touched: {}, colliding: false)
+        AgentSpawned(take: take, prompt: intent)
+}
+
+-- The take joins the stage the moment its isolated workspace and its
+-- agent exist. `drafting` is the gap between the record and the world;
+-- a crash inside it leaves a record that boot-time repair can clean.
+rule TakeGoesLive {
+    when: take: Take.created
+    requires: take.state = drafting
+    ensures:
+        take.state = running
+        take.applied = true
+    ensures: StageRebuilt(stage: take.stage)
+}
+
+-- ── the edit loop ───────────────────────────────────────────────────
+
+-- The agent edited files and went quiet (debounce is implementation).
+-- Everything derived from the take's work is refreshed, then the stage
+-- recomposes. This is also where a take *becomes* exclusive mid-flight,
+-- the moment its agent touches a migration or lockfile: the newcomer
+-- steps down rather than yanking the human's other takes off the stage.
+rule TakeEdited {
+    when: TakeEdited(_, take)
+    requires: take.state in {running, ready, needs_rebase}
+
+    let files = touched_files(take)                    -- black box: the storage engine knows
+    let now_exclusive = matches_any(files, config.exclusive_globs)
+    let became_exclusive = now_exclusive and not take.exclusive
+    let sharing_the_stage = take.applied and stage.applied_takes.count >= 2
+    let marked = take_conflicted(take)                 -- black box: its work carries markers
+
+    ensures:
+        take.files_touched = files
+        take.exclusive = now_exclusive
+        if marked:
+            take.state = needs_rebase
+        else:
+            take.state = running
+        if became_exclusive and sharing_the_stage:
+            take.applied = false
+            OperatorInformed(take: take, hint: "became exclusive (migration/lockfile) — apply it alone")
+    ensures: StageRebuilt(stage: stage)
+}
+
+-- ── composing the stage ─────────────────────────────────────────────
+
+-- The composite always exists, even conflicted — conflicts are data,
+-- not errors. But a conflicted composite is never materialized into
+-- the running app: the app stays alive on the last good composite and
+-- the collision is surfaced as a product decision, not a VCS error.
+rule ComposeStage {
+    when: StageRebuilt(stage)
+    let applied = stage.applied_takes
+    ensures:
+        stage.conflicted = has_conflicts(applied)      -- black box: composite of live + applied takes
+        if stage.conflicted:
+            stage.showing = last_good_composite
+            for t in colliding_takes(applied):         -- black box: attribution via files_touched
+                t.colliding = true
+        else:
+            stage.showing = current_composite
+            for t in stage.takes:
+                t.colliding = false                    -- stale badges clear the moment it's clean
+}
+
+-- ── toggle: apply / unapply ─────────────────────────────────────────
+
+-- Exclusive choreography: an exclusive take can only be applied alone.
+-- Applying it displaces everything else; applying anything displaces
+-- an applied exclusive. The configured DB hooks bracket an exclusive
+-- take's time on stage — snapshot before it arrives, restore after it
+-- leaves — because unapplying a take that ran a migration does not
+-- un-migrate the database.
+rule ApplyTake {
+    when: ToggleTake(_, take)
+    requires: not take.applied
+    let displaced =
+        if take.exclusive: stage.applied_takes
+        else: stage.applied_takes where exclusive
+    ensures:
+        if take.exclusive:
+            DbSnapshotTaken(stage: stage)
+        for o in displaced:
+            o.applied = false
+        take.applied = true
+    ensures: StageRebuilt(stage: stage)
+}
+
+rule UnapplyTake {
+    when: ToggleTake(_, take)
+    requires: take.applied
+    ensures:
+        take.applied = false
+        if take.exclusive:
+            DbRestored(stage: stage)
+    ensures: StageRebuilt(stage: stage)
+}
+
+-- ── keep: the accept gesture ────────────────────────────────────────
+
+-- Landing is a visual no-op. The human has been using the composite
+-- all along; keep flattens the take into what's live and the stage
+-- does not flinch. The kept record disappears — landed work is trunk
+-- history, not a session.
+rule KeepTake {
+    when: KeepTake(_, take)
+    requires: lands_cleanly(take)      -- gate: a take that collides with what's
+                                       -- live goes back to its agent, never onto trunk
+    let survivors = stage.takes - {take}
+    let landed_intent = take.intent
+    ensures:
+        WhatsLiveAdvanced(intent: landed_intent)
+        not exists take
+        for o in survivors:            -- every survivor now builds on the new live
+            if rebases_cleanly_onto_live(o):           -- black box
+                o.state = running
+            else:
+                o.state = needs_rebase -- collision recorded, not thrown; its agent can resolve
+    ensures: StageRebuilt(stage: stage)
+}
+
+-- ── drop ────────────────────────────────────────────────────────────
+
+rule DropTake {
+    when: DropTake(_, take)
+    ensures: not exists take
+    ensures: StageRebuilt(stage: stage)    -- the app snaps back
+}
+
+-- ── collision verbs: stack and send-back ────────────────────────────
+
+-- Stacking re-parents a take onto another's work: it now deliberately
+-- builds on those changes instead of colliding with them. If the stack
+-- itself conflicts, the markers are already in its workspace, ready to
+-- be the agent's next prompt.
+rule StackTake {
+    when: StackTake(_, take, onto)
+    requires: take != onto
+    requires: take.state in {running, ready, needs_rebase}
+    ensures:
+        take.stacked_on = onto
+        if stacking_conflicts(take, onto):             -- black box
+            take.state = needs_rebase
+    ensures: StageRebuilt(stage: stage)
+}
+
+-- Feedback goes into the same conversation; the take stays applied and
+-- the app hot-reloads under the human's hands.
+rule SendBack {
+    when: SendBack(_, take, text)
+    requires: agent_reachable(take)    -- its seat may be gone; then start a new take
+    ensures: AgentTold(take: take, text: text)
+}
+
+-- ── absorb: hand-tweaks flow home ───────────────────────────────────
+
+-- The human hand-edits files while poking at the app. Absorb sends
+-- each tweak hunk back into whichever applied take owns those lines.
+-- Gated: a conflicted composite is never absorbed — its markers would
+-- become literal source. What's live is immutable to absorb; a tweak
+-- nobody owns stays put and is reported (make it a new take).
+rule AbsorbTweaks {
+    when: AbsorbTweaks(_, _)
+    requires: not stage.conflicted
+    ensures:
+        for t in stage.applied_takes:
+            t.files_touched = touched_files(t)         -- hunks amended the takes that own them
+        LeftoverTweaksReported(leftover: unowned_tweaks(stage))
+    ensures: StageRebuilt(stage: stage)
+}
+
+-- ── undo ────────────────────────────────────────────────────────────
+
+-- Every state-changing command records the state it started from; undo
+-- restores it — keeps, drops, stacks and absorbs included. One step
+-- back, always available.
+rule UndoLastCommand {
+    when: UndoLastCommand(_, _)
+    ensures: StateBeforeLastCommandRestored(stage: stage)
+    ensures: StageRebuilt(stage: stage)
+}
+
+-- ── the agent reports done (F8 — planned, not yet built) ────────────
+
+rule AgentReportsDone {
+    when: AgentReportsDone(_, take)
+    requires: take.state = running
+    ensures: take.state = ready        -- awaiting human judgment: play with the app
+}
+
+-- ── the stalled take ────────────────────────────────────────────────
+
+rule StallHinted {
+    when: take: Take.created_at + config.stall_hint_after <= now
+    requires: take.state = running and take.files_touched.count = 0
+    ensures: OperatorInformed(take: take, hint: "agent has produced no changes — check its window")
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+invariant ExclusiveTakesAreAloneOnStage {
+    for a in Takes:
+        for b in Takes:
+            a != b and a.applied and b.applied
+                implies not a.exclusive and not b.exclusive
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+-- The cockpit: the status pane and the CLI verbs are one surface — the
+-- same commands driving the same daemon.
+surface Cockpit {
+    facing operator: Human
+    context stage: Stage
+
+    exposes:
+        stage.conflicted
+        stage.showing
+
+    provides:
+        StartTake(operator, intent)
+        AbsorbTweaks(operator, stage) when not stage.conflicted
+        UndoLastCommand(operator, stage)
+
+    @guarantee AcceptIsAVisualNoOp
+        -- Keeping a take does not change what the stage shows. The
+        -- composite content is identical before and after; the human
+        -- is confirming what is already in the room with them.
+
+    @guarantee VersionControlStaysInvisible
+        -- No surface ever shows a commit, branch, rebase, merge or
+        -- conflict marker. Collisions are product decisions ("take 3
+        -- collides with take 1"), never VCS errors.
+}
+
+surface TakeRow {
+    facing operator: Human
+    context take: Take
+
+    exposes:
+        take.intent
+        take.state
+        take.applied
+        take.exclusive
+        take.colliding
+
+    provides:
+        ToggleTake(operator, take)
+        KeepTake(operator, take)
+        DropTake(operator, take)
+        StackTake(operator, take, onto)
+        SendBack(operator, take, text)
+
+    timeout:
+        StallHinted
+
+    @guarantee FeedbackStaysInTheTake
+        -- Review feedback goes back into the same take's conversation,
+        -- which stays applied; the app updates under the human's hands.
+}
+
+-- The agent's seat: what compositor promises the agent — and refuses it.
+surface AgentSeat {
+    facing agent: Agent
+    context take: Take
+
+    exposes:
+        take.intent
+
+    provides:
+        TakeEdited(agent, take)
+        AgentReportsDone(agent, take) when take.state = running
+
+    @guarantee IsolationForWriting
+        -- The agent sees exactly its own take's work, branched off
+        -- what's live. Never the composite, never another take's
+        -- half-finished work — unless the human deliberately stacked
+        -- its take onto another's.
+
+    @guarantee NoVersionControlInTheSeat
+        -- The agent receives no VCS instructions and never needs to
+        -- run a VCS command. It edits files; the system snapshots.
+}
+
+------------------------------------------------------------
+-- Open Questions
+------------------------------------------------------------
+
+open question "ready -> running: what exactly re-opens a ready take — any new agent activity (as specced), an explicit send-back, or both?"
+open question "F8 agent-done: which hook mechanisms exist per agent CLI, and is ready simply unreachable for agents without one?"
+open question "Stacking lifecycle: when the take under a stack is kept or dropped, what happens to stacked_on and the stacked take's work?"
+open question "Collision attribution: exactly which takes get the colliding badge — every take whose touched files intersect the conflicted files, or something finer?"
+open question "Undo: strictly the last command globally? Is redo (undoing an undo) in the domain?"
+open question "Is drafting a domain state, or a crash-safety artifact that boot-time repair (out of scope) owns?"
+open question "Exclusive takes without DB hooks configured: does the choreography change, or is snapshot/restore simply a no-op?"
