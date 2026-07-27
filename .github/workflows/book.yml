@@ -1,0 +1,59 @@
+name: book
+
+# Renders the Quarto book and publishes it to GitHub Pages
+# (https://kirahowe.github.io/compositor/).
+#
+# Only book/ changes trigger a deploy — the CLI, its tests and the spec have
+# nothing to do with the published site, and a Clojure-only commit has no
+# business spending a Pages deploy.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "book/**"
+      - ".github/workflows/book.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Never cancel a deploy that is already publishing; queue behind it instead.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned to the version the book is rendered with locally, so CI output
+      # and `bb book` output stay identical. Bump deliberately.
+      - uses: quarto-dev/quarto-actions/setup@v2
+        with:
+          version: 1.9.38
+
+      # The book is markdown-engine only (no executable chunks), so there is
+      # no R/Python/Jupyter to set up — Quarto alone is the whole toolchain.
+      - name: Render book
+        run: quarto render book
+
+      - uses: actions/configure-pages@v5
+
+      # book/_quarto.yml sets output-dir: ../public
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
