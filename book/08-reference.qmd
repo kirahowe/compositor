@@ -25,6 +25,7 @@ commands go through the daemon (auto-started if down).
 | `comp absorb` | Fold dev-workspace hand-tweaks back into the takes that own those lines; reports unattributable leftovers. Refuses while the composite is conflicted. |
 | `comp undo [op-id]` | Restore the state before the last comp command (or to an explicit `jj op log` id), then reconcile. |
 | `comp app` | Open the stage in your browser (runs `:open-app-cmd`). |
+| `comp version` | Which build this is — stamp, commit, and the path of the executable running. Works outside a repo. |
 
 ## Status pane keys
 

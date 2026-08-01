@@ -24,13 +24,15 @@
                           [compositor.graph-test]
                           [compositor.config-test]
                           [compositor.setup-test]
-                          [compositor.tui-test])
+                          [compositor.tui-test]
+                          [compositor.version-test])
                :task     (let [{:keys [fail error]}
                                (t/run-tests 'compositor.jj-test
                                             'compositor.graph-test
                                             'compositor.config-test
                                             'compositor.setup-test
-                                            'compositor.tui-test)]
+                                            'compositor.tui-test
+                                            'compositor.version-test)]
                            (System/exit (if (pos? (+ fail error)) 1 0)))}
 
   integration {:doc  "Shell-level jj/tmux integration test (needs jj + tmux)"

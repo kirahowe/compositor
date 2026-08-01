@@ -3,6 +3,7 @@
      init [--yes]             interview + plan + confirm, then set everything up
      destroy [--force|--full] exactly invert init (--full also de-colocates)
      config [edit]            show (or open) this project's config.edn
+     version                  which build of comp this is, and where it lives
      ui                       the status pane: live session list, one-key actions
      new \"<intent>\"           spawn a session (agent in its own window)
      ls                       list sessions
@@ -26,6 +27,7 @@
             [compositor.daemon :as daemon]
             [compositor.client :as client]
             [compositor.setup :as setup]
+            [compositor.version :as version]
             [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.string :as str]))
@@ -65,6 +67,9 @@
 (defn -main [& args]
   (let [[cmd & more] args]
     (case cmd
+      ("version" "--version" "-v")
+      (version/print!)                       ; local, and works outside a repo
+
       "init"    (setup/init! (set more))
       "destroy" (setup/destroy! (set more))
       "config"  (let [repo (config/repo-root)
@@ -92,5 +97,5 @@
       "app"     (let [{:keys [cfg]} (load-proj)]
                   (p/shell {:continue true} "bash" "-c" (:open-app-cmd cfg)))
       (do (binding [*out* *err*]
-            (println "usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
+            (println "usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|version|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
           (System/exit 2)))))
