@@ -3807,6 +3807,48 @@
   (tmux cfg ["send-keys" "-t" (str session-name ":" wname) "-l" text])
   (tmux cfg ["send-keys" "-t" (str session-name ":" wname) "Enter"]))
 
+;; ── handing over the terminal ────────────────────────────────────────────────
+;;
+;; send-text is one line typed from outside; this is the other half. An agent
+;; CLI is an interactive program, and everything that makes it one — follow-up
+;; turns, pasted context, dragged-in images, its own key bindings — needs the
+;; real pty, which tmux has been holding all along. So we don't reimplement any
+;; of it: we point the user's terminal at the window.
+
+(defn socket-path
+  "Absolute path of the socket this cfg's tmux talks to, per tmux's own
+   resolution. nil when no server is up."
+  [cfg]
+  (let [{:keys [out exit]} (tmux cfg ["display-message" "-p" "#{socket_path}"]
+                                 :check? false)]
+    (when (zero? exit) (not-empty (str/trim out)))))
+
+(defn inside?
+  "Is this process running in a client of *our* server? $TMUX is
+   <socket>,<pid>,<session>, so comparing socket paths tells our windows from
+   the user's own tmux — a different server, which we may nest into freely.
+   Only same-server nesting is refused, and that's the case this routes around."
+  [cfg]
+  (boolean (when-let [t (not-empty (System/getenv "TMUX"))]
+             (when-let [sp (socket-path cfg)]
+               (= (first (str/split t #",")) sp)))))
+
+(defn select-window!
+  "Point our session's clients at `wname`. The move when we're already inside:
+   attaching from there is what tmux refuses."
+  [cfg wname]
+  (tmux cfg ["select-window" "-t" (str session-name ":" wname)]))
+
+(defn attach!
+  "Give this terminal to the session, landing on `wname` (nil = wherever it was
+   left). Blocks until the user detaches. p/shell inherits stdio, so tmux takes
+   the real tty and every key reaches the agent unmediated."
+  [cfg wname]
+  (:exit (apply p/shell {:continue true}
+                (concat (base cfg)
+                        ["attach" "-t" (cond-> session-name
+                                         wname (str ":" wname))]))))
+
 (defn list-windows
   "Window names currently in the compositor session."
   [cfg]
@@ -3908,10 +3950,12 @@
    on jj. One rolling fetch command re-arms itself on every ::status message —
    that single chain is the whole subscription story.
 
-   Keys: ↑/↓ (or j/k) select · n new take · t/space toggle · K keep · D drop
-         s stack (then the target's id digit) · a absorb · u undo · q quit"
+   Keys: ↑/↓ (or j/k) select · enter open the agent · n new take · t/space
+         toggle · K keep · D drop · s stack (then the target's id digit)
+         · a absorb · u undo · q quit"
   (:refer-clojure :exclude [run!])
   (:require [compositor.client :as client]
+            [compositor.tmux :as tmux]
             [charm.program :as program]
             [charm.message :as msg]
             [charm.components.list :as item-list]
@@ -3957,6 +4001,22 @@
             {:type ::op-done :label label :error error})
           (catch Exception e {:type ::op-done :label label :error (ex-message e)})))))
 
+(defn- open-agent-cmd
+  "Jump the attached client to a take's agent window. The pane normally runs in
+   the 'ui' window of the same tmux, so this is a window switch and the pane
+   keeps running behind it — press the prefix and come back. Run outside that
+   tmux there is no client to move, so we hand back the command that works."
+  [{:keys [cfg]} wname]
+  (program/cmd
+   (fn []
+     (try
+       (if (tmux/inside? cfg)
+         (do (tmux/select-window! cfg wname) {:type ::op-done :label (str "→ " wname)})
+         {:type ::op-done :label "open agent"
+          :error (str "run it from a terminal: " (:mux cfg "tmux -L compositor")
+                      " attach -t " tmux/session-name ":" wname)})
+       (catch Exception e {:type ::op-done :label "open agent" :error (ex-message e)})))))
+
 ;; ── model ────────────────────────────────────────────────────────────────────
 
 (defn initial-state [proj]
@@ -3995,6 +4055,10 @@
                                 nil]
       (msg/key-match? m "a")   (start-op state "absorb" {:cmd "absorb" :args []})
       (msg/key-match? m "u")   (start-op state "undo" {:cmd "undo" :args []})
+      (and sel (msg/key-match? m :enter))
+      (if-let [w (:tmux-window sel)]
+        [state (open-agent-cmd (:proj state) w)]        ; not an op — no busy gate
+        [(assoc state :flash (str "✗ take " (:id sel) " has no agent window")) nil])
       (and sel (or (msg/key-match? m "t") (msg/key-match? m " ")))
       (start-op state (str "toggle " (:id sel)) {:cmd "toggle" :args [(str (:id sel))]})
       (and sel (msg/key-match? m "K"))
@@ -4099,7 +4163,7 @@
                      flash flash
                      :else "")
         footer (style/styled
-                "↑/↓ select · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit"
+                "↑/↓ select · ↵ open agent · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit"
                 :fg gray)]
     (str title "   " daemon "\n\n"
          body "\n"
@@ -4142,7 +4206,7 @@
    uberscript — gen-script replaces this string literal with that map, and
    fails loudly if it can't find it. It stays a string in a source tree, and
    that type difference is how `info` tells the two apart."
-  {:at "2026-08-01T15:43:23Z", :sha "ef27771", :dirty? true})
+  {:at "2026-08-01T16:02:07Z", :sha "eb9f7d5", :dirty? true})
 
 ;; ── where we are ─────────────────────────────────────────────────────────────
 
@@ -4871,7 +4935,8 @@
       (let [dead (dead-window-report! cfg state ["daemon" "dev" "ui"])]
         (when (seq dead) (System/exit 1)))
       (println (str "✓ Initialized. Daemon, dev server and status pane are running in " (:mux cfg) "."))
-      (println (str "  Attach:  " (:mux cfg) " attach    (the 'ui' window is the cockpit)"))
+      (println "  Attach:  comp attach       (the 'ui' window is the cockpit)")
+      (println "           comp attach <id>  (straight into that take's agent)")
       (println "  Undo:    comp destroy    (comp destroy --full also de-colocates)"))))
 
 ;; ── destroy ──────────────────────────────────────────────────────────────────
@@ -5573,7 +5638,9 @@
      keep <id>                land it on trunk
      drop <id>                abandon it
      stack <id> <onto>        re-parent a take onto another (conflict flow, §8)
-     send <id> <text...>      type into a session's agent window (send-back)
+     send <id> <text...>      type one line into a session's agent (send-back)
+     attach [id]              hand your terminal to that agent — the real thing:
+                              follow-ups, pasted context, images, its own keys
      absorb                   fold dev-workspace hand-tweaks into their takes
      undo [opId]              restore the pre-command state, then reconcile
      app                      open the stage in the browser
@@ -5588,6 +5655,7 @@
             [compositor.daemon :as daemon]
             [compositor.client :as client]
             [compositor.setup :as setup]
+            [compositor.tmux :as tmux]
             [compositor.version :as version]
             [babashka.fs :as fs]
             [babashka.process :as p]
@@ -5603,10 +5671,48 @@
     {:ctx (config/context repo cfg) :cfg cfg
      :store (store/open state) :state state :repo repo}))
 
+(defn- die! [msg]
+  (binding [*out* *err*] (println "✗" msg))
+  (System/exit 1))
+
 (defn- reply! [{:keys [ok error]}]
   (if error
-    (binding [*out* *err*] (println "✗" error) (System/exit 1))
+    (die! error)
     (do (when (some? ok) (prn ok)) ok)))
+
+;; ── attach ───────────────────────────────────────────────────────────────────
+
+(defn- agent-window
+  "Resolve a take id to its live agent window. The daemon owns the session list
+   (it's the one reconciling it), tmux owns whether the window is still there."
+  [{:keys [cfg] :as proj} id]
+  (let [sid (or (parse-long (str id)) (die! (str "Not a take id: " id)))
+        {:keys [ok error]} (client/send! proj {:cmd "ls"})
+        _   (when error (die! error))
+        s   (first (filter #(= sid (:id %)) ok))
+        w   (:tmux-window s)]
+    (when-not s
+      (die! (str "No take " sid " — `comp ls` shows what's running.")))
+    (when-not (contains? (set (tmux/list-windows cfg)) w)
+      (die! (str "Take " sid "'s agent window is gone. The work is intact — "
+                 "keep it, drop it, or start a new take for the follow-up.")))
+    w))
+
+(defn- attach!
+  "Hand the terminal to a take's agent, or to the session as a whole. From
+   inside our own tmux, attaching is refused (and pointless) — select the
+   window instead; from anywhere else, attach for real and block until the
+   user detaches."
+  [{:keys [cfg] :as proj} id]
+  (when-not (tmux/running? cfg)
+    (die! "Nothing running here — `comp init`, or `comp new \"…\"` to start a take."))
+  (let [w (when id (agent-window proj id))]
+    (if (tmux/inside? cfg)
+      (do (tmux/select-window! cfg (or w "ui"))
+          (println (str "→ " (or w "ui"))))
+      (do (when (System/getenv "TMUX")
+            (println "(you're inside your own tmux — press your prefix twice to reach these windows)"))
+          (System/exit (tmux/attach! cfg w))))))
 
 ;; ── ls rendering ─────────────────────────────────────────────────────────────
 
@@ -5653,12 +5759,13 @@
       "drop"    (reply! (client/send! (load-proj) {:cmd "drop"   :args (vec more)}))
       "stack"   (reply! (client/send! (load-proj) {:cmd "stack"  :args (vec more)}))
       "send"    (reply! (client/send! (load-proj) {:cmd "send"   :args (vec more)}))
+      "attach"  (attach! (load-proj) (first more))     ; local: it takes the tty
       "absorb"  (reply! (client/send! (load-proj) {:cmd "absorb" :args []}))
       "undo"    (reply! (client/send! (load-proj) {:cmd "undo"   :args (vec more)}))
       "app"     (let [{:keys [cfg]} (load-proj)]
                   (p/shell {:continue true} "bash" "-c" (:open-app-cmd cfg)))
       (do (binding [*out* *err*]
-            (println "usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|version|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
+            (println "usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|version|ui|new|ls|status|toggle|keep|drop|stack|send|attach|absorb|undo|app>"))
           (System/exit 2)))))
 (ns compositor.uber
   (:require [compositor.main] [compositor.tui]))

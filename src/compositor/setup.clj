@@ -251,7 +251,8 @@
       (let [dead (dead-window-report! cfg state ["daemon" "dev" "ui"])]
         (when (seq dead) (System/exit 1)))
       (println (str "✓ Initialized. Daemon, dev server and status pane are running in " (:mux cfg) "."))
-      (println (str "  Attach:  " (:mux cfg) " attach    (the 'ui' window is the cockpit)"))
+      (println "  Attach:  comp attach       (the 'ui' window is the cockpit)")
+      (println "           comp attach <id>  (straight into that take's agent)")
       (println "  Undo:    comp destroy    (comp destroy --full also de-colocates)"))))
 
 ;; ── destroy ──────────────────────────────────────────────────────────────────

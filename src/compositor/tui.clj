@@ -8,10 +8,12 @@
    on jj. One rolling fetch command re-arms itself on every ::status message —
    that single chain is the whole subscription story.
 
-   Keys: ↑/↓ (or j/k) select · n new take · t/space toggle · K keep · D drop
-         s stack (then the target's id digit) · a absorb · u undo · q quit"
+   Keys: ↑/↓ (or j/k) select · enter open the agent · n new take · t/space
+         toggle · K keep · D drop · s stack (then the target's id digit)
+         · a absorb · u undo · q quit"
   (:refer-clojure :exclude [run!])
   (:require [compositor.client :as client]
+            [compositor.tmux :as tmux]
             [charm.program :as program]
             [charm.message :as msg]
             [charm.components.list :as item-list]
@@ -57,6 +59,22 @@
             {:type ::op-done :label label :error error})
           (catch Exception e {:type ::op-done :label label :error (ex-message e)})))))
 
+(defn- open-agent-cmd
+  "Jump the attached client to a take's agent window. The pane normally runs in
+   the 'ui' window of the same tmux, so this is a window switch and the pane
+   keeps running behind it — press the prefix and come back. Run outside that
+   tmux there is no client to move, so we hand back the command that works."
+  [{:keys [cfg]} wname]
+  (program/cmd
+   (fn []
+     (try
+       (if (tmux/inside? cfg)
+         (do (tmux/select-window! cfg wname) {:type ::op-done :label (str "→ " wname)})
+         {:type ::op-done :label "open agent"
+          :error (str "run it from a terminal: " (:mux cfg "tmux -L compositor")
+                      " attach -t " tmux/session-name ":" wname)})
+       (catch Exception e {:type ::op-done :label "open agent" :error (ex-message e)})))))
+
 ;; ── model ────────────────────────────────────────────────────────────────────
 
 (defn initial-state [proj]
@@ -95,6 +113,10 @@
                                 nil]
       (msg/key-match? m "a")   (start-op state "absorb" {:cmd "absorb" :args []})
       (msg/key-match? m "u")   (start-op state "undo" {:cmd "undo" :args []})
+      (and sel (msg/key-match? m :enter))
+      (if-let [w (:tmux-window sel)]
+        [state (open-agent-cmd (:proj state) w)]        ; not an op — no busy gate
+        [(assoc state :flash (str "✗ take " (:id sel) " has no agent window")) nil])
       (and sel (or (msg/key-match? m "t") (msg/key-match? m " ")))
       (start-op state (str "toggle " (:id sel)) {:cmd "toggle" :args [(str (:id sel))]})
       (and sel (msg/key-match? m "K"))
@@ -199,7 +221,7 @@
                      flash flash
                      :else "")
         footer (style/styled
-                "↑/↓ select · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit"
+                "↑/↓ select · ↵ open agent · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit"
                 :fg gray)]
     (str title "   " daemon "\n\n"
          body "\n"

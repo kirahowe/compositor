@@ -53,6 +53,9 @@
   destroy-test {:doc  "init↔destroy symmetry: interview, detection, full/default destroy, death report (same deps as e2e)"
                 :task (shell "bash" "test/destroy.sh")}
 
+  attach-test {:doc  "comp attach: window select from inside, real client + live pty from outside (needs jj + tmux)"
+               :task (shell "bash" "test/attach.sh")}
+
   lint        {:doc  "clj-kondo static analysis"
                :task (shell "clj-kondo" "--lint" "src" "test")}
 

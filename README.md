@@ -91,6 +91,7 @@ comp toggle 2        # the running app changes under your cursor
 comp keep 1          # land it — the app doesn't flinch
 comp stack 3 2       # takes collided? re-parent 3 onto 2, markers → its agent
 comp send 3 "resolve the conflict markers, keep both behaviors"
+comp attach 3        # hand your terminal to that agent — images, paste, the lot
 comp absorb          # hand-tweaks in the dev app flow back into their takes
 comp undo            # restore the state before the last comp command
 comp status          # megamerge + collisions + last op, as data

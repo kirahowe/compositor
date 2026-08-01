@@ -9,7 +9,8 @@
 
 (def ^:private sessions
   [{:id 1 :state "running" :applied true  :change-id "aaaaaaaaaaaaaaaa"
-    :intent "dark mode"}
+    :intent "dark mode" :tmux-window "s1"}
+   ;; no :tmux-window — an idle take whose agent window is gone
    {:id 2 :state "idle"    :applied false :change-id "bbbbbbbbbbbbbbbb"
     :intent "footer" :last-error "collides on src/footer.js with s1"}])
 
@@ -54,6 +55,18 @@
     (testing "while busy, action keys are ignored"
       (let [busy (assoc s :busy "keep 1")]
         (is (nil? (second (tui/update-fn busy (msg/key-press "t")))))))))
+
+(deftest enter-opens-the-selected-agent
+  (let [s (seed (tui/initial-state {}))]
+    (testing "a take with a live window fires the jump — and isn't an op"
+      (let [[s' cmd] (tui/update-fn s (msg/key-press :enter))]
+        (is (some? cmd))
+        (is (nil? (:busy s')) "switching windows doesn't block the pane")))
+    (testing "a take whose agent window is gone says so instead"
+      (let [s2 (first (tui/update-fn s (msg/key-press "j")))   ; select take 2
+            [s' cmd] (tui/update-fn s2 (msg/key-press :enter))]
+        (is (nil? cmd))
+        (is (str/includes? (:flash s') "no agent window"))))))
 
 (deftest new-take-flow
   (let [s (seed (tui/initial-state {}))

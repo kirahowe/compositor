@@ -5,7 +5,7 @@ bb 1.12.218, jj 0.43.0, tmux 3.6a, python 3.14. Run the whole ladder with:
 
 ```
 cd compositor
-bb lint && bb test && bb integration && bb e2e && bb recovery && bb conflict && bb tui && bb destroy-test
+bb lint && bb test && bb integration && bb e2e && bb recovery && bb conflict && bb tui && bb destroy-test && bb attach-test
 ```
 
 ## The test layers (all green)
@@ -20,6 +20,7 @@ bb lint && bb test && bb integration && bb e2e && bb recovery && bb conflict && 
 | `bb conflict` — **M3 exit criterion** | the spec §8 scenario: two takes collide on one line → the app keeps the last good composite and both takes get ⚠ badges → absorb is gated (F6) → stack the newcomer, markers land in its workspace (F7) → the "agent" resolves → composite goes clean, badges clear. Then §10 absorb (hand-tweak lands in the owning take; leftovers reported) and §9 exclusivity (a take touching migrations demotes itself; DB snapshot/restore hooks bracket its solo stage time) | `test/conflict.sh` |
 | `bb tui` — **M4 exit criterion** | the status pane is a real charm.clj app in a real tmux window, driven by *actual keystrokes* (`tmux send-keys`) and read by *actual screen scrapes* (`capture-pane`): init spawns it, a CLI-created take appears live, `t` toggles the take out of the running app, `n` + a typed intent creates a session, `K` lands the selected take on trunk, `q` quits | `test/tui.sh` |
 | `bb destroy-test` — **init↔destroy symmetry** | the first-run-trust story: init interviews over stdin with *detected* answers (trunk = the checked-out non-main branch, dev command sniffed from `bb.edn`), a take goes live through them; `destroy --full` then returns the repo byte-for-byte to pre-init (no `.jj`, clean status, HEAD unchanged); default destroy keeps `.jj` and landed work while removing state/alias/tmux; a dev command that dies instantly makes init exit nonzero with the window's captured output | `test/destroy.sh` |
+| `bb attach-test` — **the agent is reachable** | `comp attach` hands over a live pty, not a pipe: from inside compositor's own tmux it selects the window (nesting is never attempted); from a *second* tmux server it attaches a real client on the take's window, and a line typed into that outer terminal arrives on the agent's stdin — the path every follow-up prompt, paste, and dragged-in image rides. Detaching leaves the take running; unknown and non-numeric ids fail nonzero with a usable message | `test/attach.sh` |
 | jj data-model claims | the 16 assertions the whole design rests on | `docs/experiments/verify-jj-claims.sh`, jj 0.43.0 |
 
 The e2e-style suites are hermetic: each run gets its own tmux socket, its own

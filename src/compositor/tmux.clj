@@ -76,6 +76,48 @@
   (tmux cfg ["send-keys" "-t" (str session-name ":" wname) "-l" text])
   (tmux cfg ["send-keys" "-t" (str session-name ":" wname) "Enter"]))
 
+;; ── handing over the terminal ────────────────────────────────────────────────
+;;
+;; send-text is one line typed from outside; this is the other half. An agent
+;; CLI is an interactive program, and everything that makes it one — follow-up
+;; turns, pasted context, dragged-in images, its own key bindings — needs the
+;; real pty, which tmux has been holding all along. So we don't reimplement any
+;; of it: we point the user's terminal at the window.
+
+(defn socket-path
+  "Absolute path of the socket this cfg's tmux talks to, per tmux's own
+   resolution. nil when no server is up."
+  [cfg]
+  (let [{:keys [out exit]} (tmux cfg ["display-message" "-p" "#{socket_path}"]
+                                 :check? false)]
+    (when (zero? exit) (not-empty (str/trim out)))))
+
+(defn inside?
+  "Is this process running in a client of *our* server? $TMUX is
+   <socket>,<pid>,<session>, so comparing socket paths tells our windows from
+   the user's own tmux — a different server, which we may nest into freely.
+   Only same-server nesting is refused, and that's the case this routes around."
+  [cfg]
+  (boolean (when-let [t (not-empty (System/getenv "TMUX"))]
+             (when-let [sp (socket-path cfg)]
+               (= (first (str/split t #",")) sp)))))
+
+(defn select-window!
+  "Point our session's clients at `wname`. The move when we're already inside:
+   attaching from there is what tmux refuses."
+  [cfg wname]
+  (tmux cfg ["select-window" "-t" (str session-name ":" wname)]))
+
+(defn attach!
+  "Give this terminal to the session, landing on `wname` (nil = wherever it was
+   left). Blocks until the user detaches. p/shell inherits stdio, so tmux takes
+   the real tty and every key reaches the agent unmediated."
+  [cfg wname]
+  (:exit (apply p/shell {:continue true}
+                (concat (base cfg)
+                        ["attach" "-t" (cond-> session-name
+                                         wname (str ":" wname))]))))
+
 (defn list-windows
   "Window names currently in the compositor session."
   [cfg]

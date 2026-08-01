@@ -12,7 +12,9 @@
      keep <id>                land it on trunk
      drop <id>                abandon it
      stack <id> <onto>        re-parent a take onto another (conflict flow, §8)
-     send <id> <text...>      type into a session's agent window (send-back)
+     send <id> <text...>      type one line into a session's agent (send-back)
+     attach [id]              hand your terminal to that agent — the real thing:
+                              follow-ups, pasted context, images, its own keys
      absorb                   fold dev-workspace hand-tweaks into their takes
      undo [opId]              restore the pre-command state, then reconcile
      app                      open the stage in the browser
@@ -27,6 +29,7 @@
             [compositor.daemon :as daemon]
             [compositor.client :as client]
             [compositor.setup :as setup]
+            [compositor.tmux :as tmux]
             [compositor.version :as version]
             [babashka.fs :as fs]
             [babashka.process :as p]
@@ -42,10 +45,48 @@
     {:ctx (config/context repo cfg) :cfg cfg
      :store (store/open state) :state state :repo repo}))
 
+(defn- die! [msg]
+  (binding [*out* *err*] (println "✗" msg))
+  (System/exit 1))
+
 (defn- reply! [{:keys [ok error]}]
   (if error
-    (binding [*out* *err*] (println "✗" error) (System/exit 1))
+    (die! error)
     (do (when (some? ok) (prn ok)) ok)))
+
+;; ── attach ───────────────────────────────────────────────────────────────────
+
+(defn- agent-window
+  "Resolve a take id to its live agent window. The daemon owns the session list
+   (it's the one reconciling it), tmux owns whether the window is still there."
+  [{:keys [cfg] :as proj} id]
+  (let [sid (or (parse-long (str id)) (die! (str "Not a take id: " id)))
+        {:keys [ok error]} (client/send! proj {:cmd "ls"})
+        _   (when error (die! error))
+        s   (first (filter #(= sid (:id %)) ok))
+        w   (:tmux-window s)]
+    (when-not s
+      (die! (str "No take " sid " — `comp ls` shows what's running.")))
+    (when-not (contains? (set (tmux/list-windows cfg)) w)
+      (die! (str "Take " sid "'s agent window is gone. The work is intact — "
+                 "keep it, drop it, or start a new take for the follow-up.")))
+    w))
+
+(defn- attach!
+  "Hand the terminal to a take's agent, or to the session as a whole. From
+   inside our own tmux, attaching is refused (and pointless) — select the
+   window instead; from anywhere else, attach for real and block until the
+   user detaches."
+  [{:keys [cfg] :as proj} id]
+  (when-not (tmux/running? cfg)
+    (die! "Nothing running here — `comp init`, or `comp new \"…\"` to start a take."))
+  (let [w (when id (agent-window proj id))]
+    (if (tmux/inside? cfg)
+      (do (tmux/select-window! cfg (or w "ui"))
+          (println (str "→ " (or w "ui"))))
+      (do (when (System/getenv "TMUX")
+            (println "(you're inside your own tmux — press your prefix twice to reach these windows)"))
+          (System/exit (tmux/attach! cfg w))))))
 
 ;; ── ls rendering ─────────────────────────────────────────────────────────────
 
@@ -92,10 +133,11 @@
       "drop"    (reply! (client/send! (load-proj) {:cmd "drop"   :args (vec more)}))
       "stack"   (reply! (client/send! (load-proj) {:cmd "stack"  :args (vec more)}))
       "send"    (reply! (client/send! (load-proj) {:cmd "send"   :args (vec more)}))
+      "attach"  (attach! (load-proj) (first more))     ; local: it takes the tty
       "absorb"  (reply! (client/send! (load-proj) {:cmd "absorb" :args []}))
       "undo"    (reply! (client/send! (load-proj) {:cmd "undo"   :args (vec more)}))
       "app"     (let [{:keys [cfg]} (load-proj)]
                   (p/shell {:continue true} "bash" "-c" (:open-app-cmd cfg)))
       (do (binding [*out* *err*]
-            (println "usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|version|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>"))
+            (println "usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|version|ui|new|ls|status|toggle|keep|drop|stack|send|attach|absorb|undo|app>"))
           (System/exit 2)))))
