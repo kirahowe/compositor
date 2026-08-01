@@ -30,9 +30,10 @@ Reading the columns:
 
 - **state** — `running` (agent at work, or at least its window is alive),
   `needs-rebase` (this take currently conflicts — see [@sec-collisions]),
-  `idle` (its agent window is gone; the work is intact — attach and rerun
-  the agent, or drop it). You may glimpse `drafting` for the instant between
-  record and workspace creation.
+  `idle` (its agent window is gone; the work is intact, but there's no
+  session left to attach to — keep it, drop it, or start a fresh take for
+  the follow-up). You may glimpse `drafting` for the instant between record
+  and workspace creation.
 - **on?** — `▣` applied (on stage), `☐` not. The stage is always
   *live + every `▣` row*.
 - **change** — the take's permanent ID in the underlying store. You never
@@ -56,12 +57,13 @@ compositor   ● daemon
 > 2   running      ▣   yotpstloxupq  make the footer sticky
   3   running      ▣   wmzkqnrsvtwp  empty state for the search results page
 
-↑/↓ select · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit
+↑/↓ select · ↵ open agent · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit
 ```
 
 | Key | Action |
 |---|---|
 | `↑`/`↓` (or `j`/`k`) | Select a row |
+| `↵` | Open the selected take's agent window — the pane keeps running behind it, `C-b` back |
 | `n` | New take — type the intent, Enter to spawn, Esc to cancel |
 | `t` or Space | Toggle the selected take on/off stage |
 | `K` | Keep the selected take (capital — it's load-bearing) |
@@ -100,13 +102,29 @@ evaluation; the composite is whatever set you say it is.
 ## Talking to agents
 
 Each take's window (`s1`, `s2`, …) is the full, real agent CLI — its
-transcript, its permission prompts, its plan mode. Two ways in:
+transcript, its permission prompts, its plan mode. The intent you gave
+`comp new` was the opening prompt and it's what labels the row, but it was
+never meant to be everything you'd say. Three ways to say the rest:
 
-- **Go there:** `C-b w`, pick the window, type. This is the right place for
-  anything interactive.
+- **Open it:** `comp attach 2` hands your terminal to that take's agent,
+  wherever you are. This is the real thing, not a wrapper — follow-up
+  turns, pasted context, dragged-in image paths, `/`-commands, plan mode,
+  the agent's own key bindings. Anything you'd do having launched the agent
+  yourself, you do here. `C-b d` detaches and leaves it running.
+- **Go there:** already attached? `C-b w`, pick the window. `comp attach 2`
+  from inside does the same jump without the picker, and pressing `↵` on a
+  row in the status pane does it without leaving the pane.
 - **Send from outside:** `comp send 2 "use the same easing as the header
-  animation"` types into the agent's window without you leaving where you
-  are. Good for quick redirects mid-review.
+  animation"` types one line into the agent's window without you leaving
+  where you are. Good for quick redirects mid-review; for anything longer
+  than a sentence, attach.
+
+::: {.callout-tip}
+Attach is how images work. Agent CLIs take images through the terminal —
+pasted, or dragged in as a file path — and that needs the real pty, which
+is exactly what attach gives you. `comp send` is a line of text and
+nothing more.
+:::
 
 Compositor never summarizes, wraps, or filters the agent. If the agent asks
 a question, it's sitting in its window waiting for you — the stalled-take

@@ -99,6 +99,13 @@ mid-rewrite. Commands reach the daemon over a localhost socket; the CLI and
 the status pane are both thin clients of it. `ls` and `status` ask the
 daemon too — there's exactly one source of truth running.
 
+Notice what the daemon *doesn't* do: it never touches an agent's terminal.
+tmux is the pty host, and compositor renders no terminal cells of its own.
+That's the whole implementation of `comp attach` — there's nothing to
+proxy, so it points your terminal at the window tmux was already holding
+and gets out of the way. It's also why images and paste work there and
+can't work through `comp send`: one is a pty, the other is `send-keys`.
+
 Before each command executes, the daemon records the current jj operation
 id; that's the anchor `comp undo` restores to.
 
@@ -176,6 +183,7 @@ ladder runs a real daemon, real tmux, real dev server end to end:
 | `bb conflict` | The full collision flow: collide → badges → stack → markers → resolve → clean; plus absorb and exclusive/DB hooks |
 | `bb tui` | The status pane driven by real tmux keystrokes |
 | `bb destroy-test` | init ↔ destroy symmetry, byte-for-byte with `--full` |
+| `bb attach-test` | `comp attach` hands over a live pty: a line typed in an outer terminal arrives on the agent's stdin |
 
 The honest caveats: the suites use *scripted fake agents* (same window,
 same cwd, same prompt plumbing — but nobody's CI has run a live `claude`

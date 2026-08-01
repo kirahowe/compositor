@@ -21,7 +21,8 @@ commands go through the daemon (auto-started if down).
 | `comp keep <id>` | Land a take on trunk. Gated on conflicts; rebases all survivors. |
 | `comp drop <id>` | Abandon a take: window, workspace, and change all cleaned away. |
 | `comp stack <id> <onto>` | Re-parent take `id` onto take `onto`; conflict markers (if any) materialize in `id`'s workspace for its agent. |
-| `comp send <id> <text…>` | Type text into a take's agent window. |
+| `comp send <id> <text…>` | Type one line into a take's agent window. |
+| `comp attach [id]` | Hand your terminal to that take's agent — the full CLI: follow-ups, pasted context, images, its own keys. No id attaches to the session itself. From inside compositor's tmux it selects the window instead. `C-b d` detaches. |
 | `comp absorb` | Fold dev-workspace hand-tweaks back into the takes that own those lines; reports unattributable leftovers. Refuses while the composite is conflicted. |
 | `comp undo [op-id]` | Restore the state before the last comp command (or to an explicit `jj op log` id), then reconcile. |
 | `comp app` | Open the stage in your browser (runs `:open-app-cmd`). |
@@ -32,6 +33,7 @@ commands go through the daemon (auto-started if down).
 | Key | Action |
 |---|---|
 | `↑`/`↓` or `j`/`k` | Select a row |
+| `↵` | Open the selected take's agent window (the pane keeps running behind it) |
 | `n` | New take (type intent, `Enter` spawns, `Esc` cancels) |
 | `t` / `Space` | Toggle selected take on/off stage |
 | `K` | Keep selected take |
@@ -113,12 +115,14 @@ last operation on that take.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Row says `⚠ no file changes yet — check the agent in its window` | Agent stuck on login/onboarding/permission prompt | Go to its window (`C-b w`) and answer it. Badge clears on first edit. |
+| Row says `⚠ no file changes yet — check the agent in its window` | Agent stuck on login/onboarding/permission prompt | `comp attach <id>` and answer it. Badge clears on first edit. |
 | Init: "the 'dev' window died as soon as it started" (output echoed) | Dev command wrong, or depends on missing deps/env in the dev workspace | Fix `:dev-server-cmd` (or add `:warmup-cmd`) via `comp config edit`, re-run `comp init`. |
 | Agent can't find tools / behaves differently than in your terminal | Command relied on `.zshrc` aliases or functions | Inline env in `:agent-cmd` (callout above). |
 | Agent's tests/build fail immediately in its workspace | Fresh checkout: no `node_modules`, no `.env` | Set `:warmup-cmd` ([@sec-first-project]). |
-| `tmux attach` says no sessions | Wrong socket | `tmux -L compositor attach`. |
+| `tmux attach` says no sessions | Wrong socket | `comp attach` (or `tmux -L compositor attach`). |
 | Prefix keys go to the wrong tmux | You attached from inside your own tmux | Prefix twice (`C-b C-b …`) reaches the inner server; or attach from a fresh non-tmux terminal. |
+| Need to say more to an agent than one line — context, a paragraph, an image | `comp send` types a single line and nothing else | `comp attach <id>`: the real CLI, with paste and images. `C-b d` to leave. |
+| `comp` is missing a command you know exists, or behaves like an older build | A stale copy of `comp` earlier on your PATH | `comp version` — the `exe` line names the file actually running. |
 | `comp` commands hang or error, `ui` shows `○` | Daemon down (auto-restarts) or wedged (window alive, socket dead) | Wait/retry any `comp` command; if truly wedged: `tmux -L compositor kill-server`, then any `comp` command. |
 | App stopped updating; two rows show `needs-rebase` | Collision — stage is holding the last good composite | [@sec-collisions]: stack, pick one, or send back. |
 | `✗ This take collides with what's live` on keep | Trunk moved under the take | `comp send <id> "resolve the conflict…"`, then keep. |
@@ -138,7 +142,8 @@ From the compositor checkout:
 | `bb conflict` | M3: collide/stack/resolve, absorb, exclusive + DB hooks |
 | `bb tui` | M4: drive the status pane with real keystrokes |
 | `bb destroy-test` | init ↔ destroy symmetry |
+| `bb attach-test` | `comp attach` hands over a live pty (typed keys reach the agent) |
 | `bb lint` | clj-kondo, zero warnings |
-| `bb gen-script` | Emit the standalone `./compositor` uberscript |
+| `bb gen-script` | Emit the standalone `./compositor` uberscript, stamped with the build time and commit |
 | `bb book` | Render this book into `public/` |
 | `bb book-preview` | Serve the book locally with hot reload |

@@ -73,7 +73,7 @@ compositor   ● daemon
   1   running      ▣   xqrnzxlrtkrp  add a dark mode toggle
 > 2   running      ▣   yotpstloxupq  make the footer sticky
 
-↑/↓ select · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit
+↑/↓ select · ↵ open agent · n new · t toggle · K keep · D drop · s stack · a absorb · u undo · q quit
 ```
 
 That's the **status pane** — compositor's only GUI, a small list you drive
@@ -88,10 +88,17 @@ Everything the pane does also exists as a CLI:
 comp new "add a dark mode toggle"   # spawn a take, agent starts working
 comp ls                             # list takes
 comp toggle 2                       # on/off stage — the app changes live
+comp attach 1                       # sit down with that take's agent
 comp keep 1                         # land it
 comp drop 3                         # abandon it
 comp undo                           # take back the last command
 ```
+
+The intent you pass to `comp new` is the agent's opening prompt, and it's
+what labels the row — but it was never meant to be the whole conversation.
+`comp attach` gives you the agent's session as it really is: follow-up
+turns, pasted context, images, its own key bindings. Compositor composes
+what the agents produce; it doesn't stand between you and them.
 
 ## Where the work actually lives
 

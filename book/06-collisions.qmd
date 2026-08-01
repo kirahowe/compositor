@@ -77,6 +77,11 @@ The agent edits, the daemon snapshots, the composite goes clean, the badges
 disappear, and the stage catches up with both takes composited. You
 adjudicated a merge conflict without ever looking at a marker.
 
+If the overlap needs more explaining than one line — which behavior wins
+where, a screenshot of the two variants side by side — `comp attach 3` puts
+you in that agent's session to talk it through properly. Same resolution,
+more context.
+
 Stacking has one lasting consequence: **take 3 now depends on take 1**, so
 keep them in order — keep 1 first, then 3. (Try it the other way and the
 keep gate stops you, since take 3 alone conflicts with what's live.) Drop

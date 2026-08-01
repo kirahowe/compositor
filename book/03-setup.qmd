@@ -97,10 +97,24 @@ From any directory:
 
 ```bash
 $ comp
-usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|ui|new|ls|status|toggle|keep|drop|stack|send|absorb|undo|app>
+usage: comp <init [--yes]|destroy [--force|--full]|config [edit]|version|ui|new|ls|status|toggle|keep|drop|stack|send|attach|absorb|undo|app>
 ```
 
-If you see the usage line, you're done here.
+If you see the usage line, you're done here. `comp version` tells you which
+build you're on and where it lives — worth knowing now, because it's the
+first thing to check the day `comp` behaves like an older version of itself:
+
+```bash
+$ comp version
+comp  build 2026-08-01T15:43:23Z (eb9f7d5) — 2d ago
+exe   /Users/you/.local/bin/comp
+bb    v1.13.219
+```
+
+There are no release numbers yet. A build is identified by when it was
+generated and from which commit, and the `exe` line names the file actually
+running — which is the answer when a rebuild didn't seem to take, or two
+copies of `comp` are fighting over your PATH.
 
 ## Optional: run compositor's own tests
 

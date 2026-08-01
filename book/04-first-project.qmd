@@ -99,7 +99,8 @@ comp init will:
 
 Proceed? [y/N]: y
 ✓ Initialized. Daemon, dev server and status pane are running in tmux -L compositor.
-  Attach:  tmux -L compositor attach    (the 'ui' window is the cockpit)
+  Attach:  comp attach       (the 'ui' window is the cockpit)
+           comp attach <id>  (straight into that take's agent)
   Undo:    comp destroy    (comp destroy --full also de-colocates)
 ```
 
@@ -126,11 +127,13 @@ already-initialized project it means "ensure everything is up", not
 ## Look around
 
 ```bash
-tmux -L compositor attach
+comp attach
 ```
 
-(From a terminal that isn't already inside tmux, ideally — see
-[@sec-tmux-sockets].) Use `C-b w` to see the three windows init created:
+(That's `tmux -L compositor attach` with the socket remembered for you —
+[@sec-tmux-sockets] explains why the socket matters. From a terminal that
+isn't already inside tmux, ideally.) Use `C-b w` to see the three windows
+init created:
 
 - **`daemon`** — compositor's background process. You'll rarely look at it;
   its log also goes to a file (see [@sec-first-logs]).
@@ -237,11 +240,18 @@ on its first real edit.
 Now review — which, in compositor, means *use the app*. Click the toggle.
 Check the header in both modes. Resize the window.
 
-Not quite right? Tell the agent, either by typing directly in its window or
-from outside:
+Not quite right? Tell the agent. One line from wherever you are:
 
 ```bash
 comp send 1 "the toggle looks cramped on mobile — give it more touch area"
+```
+
+Or go sit with it, which is what you want the moment there's more to say
+than a sentence — a screenshot of the cramped toggle, a paragraph about the
+design system, a plan to talk through:
+
+```bash
+comp attach 1    # your terminal, its agent, nothing in between; C-b d leaves
 ```
 
 The take is still applied while the agent responds, so the fix appears under

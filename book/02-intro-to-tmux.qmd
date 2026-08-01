@@ -72,6 +72,9 @@ tmux -L compositor attach     # step into compositor's world
 # ... C-b d to step back out
 ```
 
+(`comp attach` is the same thing with the `-L compositor` part remembered
+for you — see [@sec-tmux-sockets] for why that flag is there at all.)
+
 Detaching is not quitting. The agents keep working, the dev server keeps
 serving. Attaching again puts you back exactly where you were. This
 asymmetry — cheap to leave, cheap to return — is the tmux habit worth
@@ -104,11 +107,23 @@ Compositor runs on its own socket for two reasons:
 The practical consequence: **every tmux command aimed at compositor's world
 needs the `-L compositor` flag.** `tmux attach` will say there's nothing to
 attach to (or attach to your own unrelated tmux); `tmux -L compositor
-attach` is the one you want. A shell alias earns its keep here:
+attach` is the one you want.
+
+Which is why compositor gives you a shortcut that remembers the socket:
+
+```bash
+comp attach       # = tmux -L compositor attach
+comp attach 2     # ...landing directly on take 2's agent window
+```
+
+Use `comp attach` and the socket stops being something you think about. The
+raw form is still worth knowing, because everything *else* you might want to
+ask tmux — `list-windows`, `kill-server`, `source-file` — still needs the
+flag. A shell alias earns its keep for those:
 
 ```bash
 alias tc='tmux -L compositor'
-# then:  tc attach
+# then:  tc list-windows
 ```
 
 ::: {.callout-warning}
@@ -116,9 +131,14 @@ alias tc='tmux -L compositor'
 
 Attaching to compositor's server from a shell that's already inside your own
 tmux gives you tmux-in-tmux: the outer server eats your prefix. It works —
-press the prefix twice (`C-b C-b w`) to reach the inner server — but it's
-nobody's favorite. The comfortable move is to attach from a fresh terminal
-tab that isn't in tmux at all.
+press the prefix twice (`C-b C-b w`) to reach the inner server, and `comp
+attach` reminds you of that when it notices — but it's nobody's favorite.
+The comfortable move is to attach from a fresh terminal tab that isn't in
+tmux at all.
+
+Running `comp attach` from a shell *inside compositor's own* session is a
+different thing entirely, and it does the sensible one: it selects the
+window rather than nesting a server inside itself.
 :::
 
 ## Your config comes with you
