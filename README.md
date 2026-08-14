@@ -1,5 +1,14 @@
 # compositor
 
+> [!IMPORTANT]
+> This library is under development and still being dogfooded. The documentation
+below is AI-generated and not reviewed yet.
+>
+> Feel free to use or explore (and if you do please let me know what issues you
+run into!), but please know this is mostly here for the sake of building in
+public and not considered ready for release yet.
+
+
 Manage many concurrent coding-agent sessions against one repo, and composite
 all their in-flight work into **one live, running dev server**. Review by
 *using the app*, not reading diffs. Version control (jujutsu) is the storage
